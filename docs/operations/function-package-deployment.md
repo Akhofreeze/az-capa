@@ -16,8 +16,10 @@ artifact.
 
 ## Prerequisites
 
-- Docker Desktop configured to use Linux containers.
-- Docker Buildx (included with current Docker Desktop releases).
+- Either standalone Docker Engine in a WSL2 distribution, or Docker Desktop
+  configured to use Linux containers.
+- Docker Buildx installed alongside the selected engine (included with current
+  Docker Desktop releases).
 - PowerShell 7 or Windows PowerShell 5.1.
 - Network access from Docker to the configured container registry, Debian
   package repositories, and the configured Python package feed.
@@ -32,8 +34,8 @@ order:
 Python, Node.js, pytest, Azure CLI, and Azure Functions Core Tools do not need to
 be installed on the laptop to build the package.
 
-If an HTTPS-inspecting proxy is used, configure Docker Desktop to use the proxy
-and trust its root certificate before building. Never pass package-feed tokens
+If an HTTPS-inspecting proxy is used, configure the selected Docker environment
+to use the proxy and trust its root certificate before building. Never pass package-feed tokens
 as Docker build arguments; use BuildKit secrets when private-feed credentials
 are introduced.
 
@@ -44,6 +46,24 @@ Run from any directory:
 ```powershell
 .\build-function-package.ps1
 ```
+
+The `-Engine` option accepts `Auto` (default), `WSL`, or `DockerDesktop`.
+`Auto` checks installed WSL distributions for a running standalone Linux Docker
+engine with Buildx first, then falls back to the Windows Docker CLI. Docker
+Desktop's internal WSL distributions are excluded. Explicit engine selection
+fails if that engine is unavailable; a failed build never retries on another
+engine.
+
+```powershell
+.\build-function-package.ps1 -Engine WSL
+.\build-function-package.ps1 -Engine DockerDesktop
+```
+
+The WSL route runs `/usr/bin/docker` as the distribution's `root` user against
+its local Unix socket, using the default Buildx builder. The Docker service must
+already be running (for example, enabled at distribution startup). Repository
+and temporary export paths are translated with `wslpath`; ZIP validation and
+checksum generation still run in Windows PowerShell.
 
 Force a build without Docker layer cache or choose another output directory:
 

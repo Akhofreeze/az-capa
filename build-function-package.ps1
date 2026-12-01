@@ -3,7 +3,9 @@ param(
     [string] $OutputDirectory = (Join-Path $PSScriptRoot 'artifacts'),
     [ValidatePattern('^https://')]
     [string] $PackageIndexUrl,
-    [switch] $NoCache
+    [switch] $NoCache,
+    [ValidateSet('Auto', 'WSL', 'DockerDesktop')]
+    [string] $Engine = 'Auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,26 +39,105 @@ function Invoke-NativeCommand {
     }
 }
 
-$dockerCommand = Get-Command docker.exe -ErrorAction SilentlyContinue
-if ($dockerCommand) {
-    $docker = $dockerCommand.Source
+function Get-NativeCommandResult {
+    param(
+        [Parameter(Mandatory)]
+        [string] $FilePath,
+
+        [Parameter(Mandatory)]
+        [string[]] $ArgumentList
+    )
+
+    # Windows PowerShell turns native stderr into errors before we can inspect the exit code.
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = @(& $FilePath @ArgumentList 2>&1)
+    [pscustomobject]@{
+        ExitCode = $LASTEXITCODE
+        Output = ($output -join "`n").Trim()
+    }
+}
+
+$docker = $null
+$dockerArguments = @()
+$wslDistribution = $null
+
+if ($Engine -ne 'DockerDesktop') {
+    $wslCommand = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    if ($wslCommand) {
+        $distributions = Get-NativeCommandResult $wslCommand.Source @('--list', '--quiet')
+        if ($distributions.ExitCode -eq 0) {
+            foreach ($line in ($distributions.Output -split "`n")) {
+                $distribution = ("$line" -replace "`0", '').Trim()
+                if (-not $distribution -or $distribution -like 'docker-desktop*') {
+                    continue
+                }
+
+                # Pin the Linux CLI and socket so Desktop integration cannot be selected.
+                $arguments = @(
+                    '--distribution', $distribution, '--user', 'root', '--exec',
+                    '/usr/bin/docker', '--host', 'unix:///var/run/docker.sock'
+                )
+                $version = Get-NativeCommandResult $wslCommand.Source ($arguments + @('version', '--format', '{{.Server.Os}}'))
+                if ($version.ExitCode -ne 0 -or $version.Output -ne 'linux') {
+                    Write-Warning "Standalone Docker is unavailable in WSL distribution '${distribution}': $($version.Output)"
+                    continue
+                }
+                $buildxVersion = Get-NativeCommandResult $wslCommand.Source ($arguments + @('buildx', 'version'))
+                if ($buildxVersion.ExitCode -ne 0) {
+                    Write-Warning "Docker Buildx is unavailable in WSL distribution '${distribution}': $($buildxVersion.Output)"
+                    continue
+                }
+
+                $docker = $wslCommand.Source
+                $dockerArguments = $arguments
+                $wslDistribution = $distribution
+                break
+            }
+        }
+        else {
+            Write-Warning "Could not list WSL distributions: $($distributions.Output)"
+        }
+    }
+
+    if (-not $docker) {
+        if ($Engine -eq 'WSL') {
+            throw 'No standalone WSL Linux Docker engine with Buildx is available. Start the Docker service in a WSL distribution and retry.'
+        }
+        Write-Host 'No usable standalone WSL Docker engine found; checking Docker Desktop.'
+    }
+}
+
+if (-not $docker) {
+    $dockerCommand = Get-Command docker.exe -ErrorAction SilentlyContinue
+    if ($dockerCommand) {
+        $docker = $dockerCommand.Source
+    }
+    else {
+        $docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
+    }
+    if (-not (Test-Path -LiteralPath $docker -PathType Leaf)) {
+        throw 'Docker Desktop CLI was not found. Install Docker Desktop or use a standalone WSL Docker engine with Buildx.'
+    }
+
+    $version = Get-NativeCommandResult $docker @('version', '--format', '{{.Server.Os}}')
+    if ($version.ExitCode -ne 0) {
+        throw "Docker Desktop engine is unavailable: $($version.Output)"
+    }
+    $dockerOs = $version.Output
+    if ($dockerOs -ne 'linux') {
+        throw "Docker must use Linux containers; the current engine reports '$dockerOs'."
+    }
+}
+
+if ($wslDistribution) {
+    Write-Host "Engine:   WSL ($wslDistribution)"
 }
 else {
-    $docker = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
-}
-if (-not (Test-Path -LiteralPath $docker -PathType Leaf)) {
-    throw 'Docker was not found. Install Docker Desktop, enable Linux containers, and restart this shell.'
+    Write-Host 'Engine:   Docker Desktop (Windows CLI)'
 }
 
-$dockerOs = (& $docker version --format '{{.Server.Os}}' 2>$null).Trim()
-if ($LASTEXITCODE -ne 0) {
-    throw 'Docker Desktop is installed, but its engine is unavailable.'
-}
-if ($dockerOs -ne 'linux') {
-    throw "Docker must use Linux containers; the current engine reports '$dockerOs'."
-}
-
-Invoke-NativeCommand $docker @('buildx', 'version')
+Invoke-NativeCommand $docker ($dockerArguments + @('buildx', 'version'))
 
 $resolvedOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $temporaryOutput = Join-Path ([System.IO.Path]::GetTempPath()) ("az-capacity-package-{0}" -f [guid]::NewGuid())
@@ -66,20 +147,32 @@ try {
     New-Item -ItemType Directory -Path $temporaryOutput -Force | Out-Null
     New-Item -ItemType Directory -Path $resolvedOutput -Force | Out-Null
 
+    $buildRoot = $PSScriptRoot
+    $buildOutput = $temporaryOutput
+    if ($wslDistribution) {
+        $pathArguments = @('--distribution', $wslDistribution, '--user', 'root', '--exec', 'wslpath', '-a', '-u')
+        $buildRoot = (Invoke-NativeCommand $docker ($pathArguments + @($PSScriptRoot))).Trim()
+        $buildOutput = (Invoke-NativeCommand $docker ($pathArguments + @($temporaryOutput))).Trim()
+        $dockerfile = "$buildRoot/tools/function-package/Dockerfile"
+    }
+
     $buildArguments = @(
         'buildx', 'build',
         '--file', $dockerfile,
         '--platform', 'linux/amd64',
         '--target', 'export',
         '--build-arg', "PIP_INDEX_URL=$PackageIndexUrl",
-        '--output', "type=local,dest=$temporaryOutput"
+        '--output', "type=local,dest=$buildOutput"
     )
+    if ($wslDistribution) {
+        $buildArguments += @('--builder', 'default')
+    }
     if ($NoCache) {
         $buildArguments += '--no-cache'
     }
-    $buildArguments += $PSScriptRoot
+    $buildArguments += $buildRoot
 
-    Invoke-NativeCommand $docker $buildArguments
+    Invoke-NativeCommand $docker ($dockerArguments + $buildArguments)
 
     $temporaryPackage = Join-Path $temporaryOutput 'az-capacity-function.zip'
     if (-not (Test-Path -LiteralPath $temporaryPackage -PathType Leaf)) {
