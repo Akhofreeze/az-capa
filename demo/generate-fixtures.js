@@ -1,0 +1,161 @@
+const fs = require("node:fs");
+
+const REFERENCE_TIME = "2026-01-31T12:00:00.000Z";
+const REQUIREMENTS = [
+  { key: "regularPriority", label: "Not an Azure Spot instance", failureReason: "Spot VMs aren't supported by on-demand capacity reservations." },
+  { key: "dedicatedHost", label: "No dedicated host", failureReason: "VMs deployed on Azure Dedicated Hosts aren't supported by ODCR." },
+  { key: "availabilitySet", label: "No availability set", failureReason: "Availability sets aren't supported by ODCR. The VM's update-domain placement is inherited from this availability set and isn't reported as a separate failure." },
+  { key: "proximityPlacementGroup", label: "No proximity placement group", failureReason: "Proximity placement groups are an unsupported ODCR deployment constraint." },
+  { key: "ultraDisk", label: "No Ultra Disk Storage", failureReason: "Azure Ultra Disk Storage isn't supported with ODCR." },
+  { key: "legacyVMNVA", label: "Eligible for the ODCR capacity SLA (no LegacyVMNVA tag)", failureReason: "The ODCR SLA doesn't apply to deployments using the LegacyVMNVA tag." },
+  { key: "vmssPlacementModel", label: "VMSS placement model" },
+  { key: "vmSkuSupport", label: "VM SKU supports ODCR", failureReason: "This VM SKU doesn't support on-demand capacity reservations in this region." },
+];
+
+function unusedHoursForDay(day, seed, deleted) {
+  if (deleted) return day >= 15 + Math.floor(seed / 3) * 2 ? 0 : 4 + (day * 3 + seed) % 17;
+  const scenario = ["efficient", "persistent", "reduced", "recent", "intermittent", "growing"][seed % 6];
+  switch (scenario) {
+    case "efficient":
+      return (day + seed) % (5 + seed % 4) === 0 ? 0.25 * (1 + Math.floor(seed / 6)) : 0;
+    case "persistent":
+      return 18 + (day * 5 + seed * 3) % 7;
+    case "reduced":
+      return day < 14 + Math.floor(seed / 6) * 3 ? 18 + (day + seed) % 7 : ((day + seed) % 5) * 0.25;
+    case "recent":
+      return day < 10 + seed % 8 ? 0 : 7 + (day * 3 + seed) % 16;
+    case "intermittent":
+      return (day + seed * 3) % 7 < 2 ? 10 + (day + seed) % 12 : ((day + seed) % 4) * 0.5;
+    default:
+      return Math.min(24, Math.max(0, day - (4 + seed % 5)) * 0.75 + ((day + seed) % 4) * 0.25);
+  }
+}
+
+function generateFixtures() {
+  const subscriptions = [
+    { id: "00000000-0000-4000-8000-000000000001", name: "Demo - Retail", businessContext: { business_unit: "Retail", environment: "Production" } },
+    { id: "00000000-0000-4000-8000-000000000002", name: "Demo - Platform", businessContext: { business_unit: "Platform", environment: "Production" } },
+    { id: "00000000-0000-4000-8000-000000000003", name: "Demo - Sandbox", businessContext: { business_unit: null, environment: "Development" } },
+  ];
+  const locations = [
+    { id: "westeurope", name: "West Europe" },
+    { id: "eastus", name: "East US" },
+  ];
+  const metadata = {
+    referenceData: {},
+    businessContext: { fields: { business_unit: "Business Unit", environment: "Environment" } },
+  };
+  const dates = Array.from({ length: 30 }, (_, index) =>
+    new Date(Date.UTC(2026, 0, index + 1)).toISOString().slice(0, 10)
+  );
+  const groups = [];
+  const reservations = [];
+  const vms = [];
+  for (const [subscriptionIndex, subscription] of subscriptions.entries()) {
+    for (const [locationIndex, location] of locations.entries()) {
+      const resourceGroup = `rg-demo-${subscriptionIndex + 1}-${location.id}`;
+      const groupName = `crg-demo-${subscriptionIndex + 1}-${location.id}`;
+      const groupId = `/subscriptions/${subscription.id}/resourcegroups/${resourceGroup}/providers/microsoft.compute/capacityreservationgroups/${groupName}`;
+      const common = {
+        subscriptionId: subscription.id, subscriptionName: subscription.name,
+        resourceGroup, location: location.id, locationDisplayName: location.name,
+        businessContext: { ...subscription.businessContext },
+      };
+      const constrained = (subscriptionIndex + locationIndex) % 2 === 1;
+      const allocatedStatus = constrained ? "Allocated, overallocated" : "Allocated, within capacity";
+      const statuses = [
+        allocatedStatus, constrained ? "Associated, no capacity" : "Associated, capacity available",
+        "Associated, capacity fully used", allocatedStatus, "Allocated, within capacity",
+        "Configuration issue", "Not associated",
+      ];
+      groups.push({
+        ...common, id: groupId, name: groupName,
+        resourceType: "microsoft.compute/capacityreservationgroups",
+        deploymentType: locationIndex === 0 ? "Zonal" : "Regional", resourceExists: true,
+      });
+      for (let index = 0; index < 4; index += 1) {
+        const name = `cr-demo-${index + 1}`;
+        const deleted = index === 3;
+        const seed = (subscriptionIndex * locations.length + locationIndex) * 3 + (deleted ? 0 : index);
+        const unusedHours = dates.map((_, day) => unusedHoursForDay(day, seed, deleted));
+        const hourlyRate = [0.125, 0.25, 0.5, 0.25][index];
+        const unusedCost = unusedHours.map((hours) => hours * hourlyRate);
+        const rolling = {};
+        for (const [prefix, days] of [["lastDay", 1], ["last7Days", 7], ["last30Days", 30]]) {
+          rolling[`${prefix}UnusedHours`] = unusedHours.slice(-days).reduce((sum, value) => sum + value, 0);
+          rolling[`${prefix}UnusedCost`] = unusedCost.slice(-days).reduce((sum, value) => sum + value, 0);
+        }
+        reservations.push({
+          ...common, id: `${groupId}/capacityreservations/${name}`, name,
+          resourceType: "microsoft.compute/capacityreservationgroups/capacityreservations",
+          capacityReservationGroupId: groupId, capacityReservationGroupName: groupName,
+          logicalZone: !deleted && locationIndex === 0 ? String(index + 1) : null,
+          physicalZone: !deleted && locationIndex === 0 ? String((index + subscriptionIndex + 1) % 3 + 1) : null,
+          vmSize: deleted ? null : ["Standard_D2s_v5", "Standard_D4s_v5", "Standard_E4s_v5"][index],
+          reservedQuantity: deleted ? null : index === 0 ? (constrained ? 1 : 2) : index === 1 ? (constrained ? 0 : 1) : 1,
+          resourceExists: !deleted,
+          unusedHours, unusedCost, ...rolling,
+        });
+      }
+      for (let index = 0; index < 7; index += 1) {
+        const name = `vm-demo-${subscriptionIndex + 1}-${location.id}-${index + 1}`;
+        const associated = index !== 6;
+        const matched = index < 5;
+        const reservationIndex = [0, 1, 2, 0, 2, 1, 0][index];
+        const reservation = reservations[reservations.length - 4 + reservationIndex];
+        const requirement = index === 4
+          ? [{ key: "vmSkuSupport", status: "Unknown", reason: "Synthetic SKU reference is unavailable for this VM." }]
+          : index === 5
+            ? [{ key: "regularPriority", status: "Failed" }]
+            : [];
+        const decision = ["required", "required", "required", "not_required", null, "not_required", null][index];
+        vms.push({
+          ...common, id: `/subscriptions/${subscription.id}/resourcegroups/${resourceGroup}/providers/microsoft.compute/virtualmachines/${name}`,
+          resourceType: "microsoft.compute/virtualmachines", name,
+          vmSize: reservation.vmSize, logicalZone: reservation.logicalZone,
+          physicalZone: reservation.physicalZone,
+          isVmssFlexible: index === 2, powerState: index === 1 || index === 2 ? "VM deallocated" : "VM running",
+          reservationStatus: statuses[index],
+          capacityReservationGroupId: associated ? groupId : null,
+          capacityReservationGroupName: associated ? groupName : null,
+          matchingCapacityReservationId: matched ? reservation.id : null,
+          matchingCapacityReservationName: matched ? reservation.name : null,
+          reservationCapacity: matched ? reservation.reservedQuantity : null,
+          reservationAssociatedCount: matched ? [2, 1, 2][reservationIndex] : null,
+          reservationAllocatedCount: matched ? [2, 0, 1][reservationIndex] : null,
+          isCapacityReservationAllocated: matched ? [0, 3, 4].includes(index) : null,
+          odcrSupportabilityStatus: index === 4 ? "Unknown" : index === 5 ? "Unsupported" : "Supported",
+          odcrRequirements: requirement,
+          odcrCoverage: decision ? {
+            decision, priority: decision === "required" ? ["high", "medium", "low"][index] : null,
+            note: decision === "required" ? "Synthetic workload: review coverage before the next release." : "Synthetic non-critical workload.",
+            updatedAt: "2026-01-29T12:00:00.000Z",
+            updatedBy: { tenantId: "demo", objectId: "demo-editor", displayName: "Demo editor" },
+          } : null,
+        });
+      }
+    }
+  }
+  return {
+    referenceTime: REFERENCE_TIME, subscriptions, locations,
+    coverage: {
+      metadata: { ...metadata, schemaVersion: 3, odcrRequirements: { defaultStatus: "Passed", definitions: REQUIREMENTS } },
+      value: vms,
+    },
+    usage: {
+      schemaVersion: 2,
+      metadata: {
+        ...metadata, schemaVersion: 1,
+        usage: { currency: "USD", dates, coverageStart: dates[0], coverageEnd: dates.at(-1), finalizationLagDays: 1, isAvailable: true },
+      },
+      capacityReservationGroups: groups, capacityReservations: reservations,
+    },
+  };
+}
+
+if (require.main === module) {
+  if (process.argv.length !== 3) throw new Error("Usage: node generate-fixtures.js <output.json>");
+  fs.writeFileSync(process.argv[2], `${JSON.stringify(generateFixtures(), null, 2)}\n`);
+}
+
+module.exports = { generateFixtures };

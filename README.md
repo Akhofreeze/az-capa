@@ -44,6 +44,22 @@ role assignment, and application package deployment remain separate steps.
 See [Install Azure Capacity in Azure](docs/operations/installation.md) for the
 complete installation procedure.
 
+## Demo
+
+[Try the live ODCR demo](https://gibet-code.github.io/az-capa/) with entirely
+synthetic data. Changes stay in your browser; no Azure connection is used.
+
+To preview the same Coverage and Usage demo locally, without Azure credentials
+or a backend:
+
+```powershell
+.\start-demo.ps1
+```
+
+Open `http://127.0.0.1:4173/az-capa/`. Requires Node.js 22+ and PowerShell 7+.
+See the [demo guide](demo/README.md) for packaging, tests, reset behavior, and
+manual GitHub Pages publishing.
+
 ## License
 
 Azure Capacity is licensed under the [Apache License 2.0](LICENSE).

@@ -79,8 +79,8 @@ function createPreferenceStoreFeature() {
     preferenceStoreInitialized: false,
     _preferenceStorageKey: null,
 
-    initializePreferences(user) {
-      this._preferenceStorageKey = frontendPreferenceStorageKey(user);
+    initializePreferences(user, storageKey = frontendPreferenceStorageKey(user)) {
+      this._preferenceStorageKey = storageKey;
       const preferences = this._readFrontendPreferences();
       this.globalScope = cloneFrontendGlobalScope(preferences.globalScope);
       this.globalScopeDraft = cloneFrontendGlobalScope(preferences.globalScope);

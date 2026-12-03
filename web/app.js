@@ -15,6 +15,7 @@ function applyFeatures(root, ...features) {
 
 function app() {
   const root = {
+    demo: null,
     page: "settings",
     tab: "app",
     user: { name: "…", detail: "", authenticated: false, local: false, roles: [], capabilities: { useOdcr: false, administer: false } },

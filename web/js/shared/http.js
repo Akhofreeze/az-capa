@@ -11,7 +11,7 @@ async function extractResponseError(response, fallback = "request failed") {
 }
 
 async function requestResponse(url, options = {}, fallback = "request failed") {
-  const response = await fetch(url, options);
+  const response = await sendRequest(url, options);
   if (!response.ok) throw new Error(await extractResponseError(response, fallback));
   return response;
 }

@@ -12,6 +12,8 @@ from functions.web_bp import WEB_DIR
 class ReportModelTests(unittest.TestCase):
     def run_model_scenario(self, scenario: str, scripts: list[str] | None = None) -> dict:
         script_paths = scripts or ["js/shared/report-model.js"]
+        if "js/shared/http.js" in script_paths:
+            script_paths = ["js/shared/transport.js", *script_paths]
         script_loaders = "\n".join(
             f'vm.runInThisContext(fs.readFileSync({json.dumps(str(WEB_DIR / path))}, "utf8"));'
             for path in script_paths

@@ -191,6 +191,31 @@ try {
     $entries = [System.IO.Compression.ZipFile]::OpenRead($packagePath)
     try {
         $entryNames = @($entries.Entries.FullName)
+        $transport = $entries.GetEntry('web/js/shared/transport.js')
+        $index = $entries.GetEntry('web/index.html')
+        if (-not $transport -or -not $index) {
+            throw 'Deployment package is missing the production frontend entry points.'
+        }
+        $reader = [System.IO.StreamReader]::new($transport.Open())
+        try {
+            $transportText = $reader.ReadToEnd()
+        }
+        finally {
+            $reader.Dispose()
+        }
+        $reader = [System.IO.StreamReader]::new($index.Open())
+        try {
+            $indexText = $reader.ReadToEnd()
+        }
+        finally {
+            $reader.Dispose()
+        }
+        if ($transportText -ne [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'web\js\shared\transport.js')) -or
+            $transportText.Contains('createDemoTransport') -or
+            -not $indexText.Contains('<script src="js/shared/transport.js"></script>') -or
+            $indexText.Contains('demo/bootstrap.js') -or $indexText.Contains('demo/fixtures.json')) {
+            throw 'Deployment package does not select the production-only transport.'
+        }
     }
     finally {
         $entries.Dispose()
@@ -206,7 +231,7 @@ try {
         throw 'Deployment package does not contain Python runtime dependencies.'
     }
 
-    $forbiddenPatterns = @('tests/*', 'local.settings*.json', '.git/*', 'tools/*', 'infra/*')
+    $forbiddenPatterns = @('tests/*', 'local.settings*.json', '.git/*', 'tools/*', 'infra/*', 'demo/*', 'web/demo/*')
     foreach ($pattern in $forbiddenPatterns) {
         if ($entryNames | Where-Object { $_ -like $pattern }) {
             throw "Deployment package contains forbidden content matching '$pattern'."

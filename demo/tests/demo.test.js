@@ -1,0 +1,299 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { once } = require("node:events");
+const { generateFixtures } = require("../generate-fixtures");
+const { buildDemo, validatePackage } = require("../package");
+const { createPreviewServer } = require("../serve");
+
+const ROOT = path.resolve(__dirname, "..", "..");
+
+function harness({ loadData, storage, fetch: fetchOverride } = {}) {
+  const entries = new Map();
+  const localStorage = storage || {
+    getItem: (key) => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: (key) => entries.delete(key),
+  };
+  const errors = [];
+  const context = vm.createContext({
+    URL, Response, AbortController, DOMException, structuredClone, setTimeout, clearTimeout,
+    document: { currentScript: { src: "http://localhost/az-capa/js/shared/transport.js" } },
+    window: { localStorage },
+    console: { ...console, error: (...args) => errors.push(args) },
+    fetch: fetchOverride || (async () => { throw new Error("Unexpected network request"); }),
+  });
+  const load = (relative) => vm.runInContext(fs.readFileSync(path.join(ROOT, relative), "utf8"), context);
+  load("demo\\transport.js");
+  context.testOptions = {
+    loadData: loadData || (async () => generateFixtures()),
+    getStorage: () => localStorage,
+    referenceTime: "2026-12-03T12:00:00.000Z",
+    storagePrefix: "az-capacity.demo.v1.test",
+  };
+  const transport = vm.runInContext("createDemoTransport(testOptions)", context);
+  const send = async (url, body, method = "POST") => {
+    const response = await transport.send(url, { method, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  return { context, entries, errors, transport, send, load, localStorage };
+}
+
+test("coherent fixtures feed the actual Coverage and Usage report models", async () => {
+  const h = harness();
+  h.load("web\\js\\shared\\business-context.js");
+  h.load("web\\js\\features\\coverage-report-model.js");
+  h.load("web\\js\\features\\odcr-usage-model.js");
+  const coverage = (await h.send("/api/odcr/coverage", {})).body;
+  const usage = (await h.send("/api/odcr_usage/list", {})).body;
+  assert.equal(coverage.count, 42);
+  assert.deepEqual(usage.counts, { capacityReservationGroups: 6, capacityReservations: 24 });
+  assert.equal(coverage.value.filter((row) => row.odcrCoverage?.decision === "required").length, 18);
+  assert.equal(coverage.value.filter((row) => row.odcrSupportabilityStatus === "Unsupported").length, 6);
+  assert.equal(coverage.value.filter((row) => row.odcrSupportabilityStatus === "Unknown").length, 6);
+  assert.equal(usage.metadata.usage.coverageEnd, "2026-12-02");
+  assert.equal(usage.metadata.usage.dates.length, 30);
+  assert.equal(coverage.value[0].odcrCoverage.updatedAt, "2026-12-01T12:00:00.000Z");
+  h.context.coverage = coverage;
+  h.context.usage = usage;
+  const view = vm.runInContext(`buildCoverageReportViewModel({
+    referenceRows: coverage.value, metadata: coverage.metadata, groupBy: "none"
+  })`, h.context);
+  assert.equal(view.referenceCount, 42);
+  assert.equal(view.marking.total.markedReferenceCount, 30);
+  const models = vm.runInContext(`buildOdcrUsageModels(
+    usage.capacityReservationGroups, usage.capacityReservations, usage.metadata
+  )`, h.context);
+  assert.equal(models.groupRows.length, 6);
+  assert.equal(models.groupRows[0].reservationCount, 3);
+  assert.equal(models.groupRows[0].last30DaysUnusedHours, 1102.25);
+  assert.equal(models.groupRows[0].last30DaysUnusedCost, 350.8125);
+  assert.equal(models.groupRows[0].last7DaysUnusedHours, 150);
+  for (const row of coverage.value.filter((row) => row.matchingCapacityReservationId)) {
+    assert(usage.capacityReservations.some((reservation) => reservation.id === row.matchingCapacityReservationId));
+  }
+});
+
+test("usage histories illustrate efficient, wasteful, remediated, and emerging reservations", () => {
+  const rows = generateFixtures().usage.capacityReservations;
+  const total = (values) => values.reduce((sum, value) => sum + value, 0);
+  const [efficient, persistent, reduced, deleted, recent, intermittent, growing] = rows;
+  assert(efficient.last30DaysUnusedHours <= 5, "An efficient reservation should have negligible waste.");
+  assert(persistent.last30DaysUnusedHours >= 500, "Persistent waste should stand out in the monthly total.");
+  assert(persistent.last7DaysUnusedHours >= 120);
+  assert(total(reduced.unusedHours.slice(0, 7)) >= 120);
+  assert(reduced.last7DaysUnusedHours <= 7, "Remediation should leave little recent waste.");
+  assert(recent.unusedHours.slice(0, 10).every((hours) => hours === 0));
+  assert(recent.last7DaysUnusedHours >= 70, "Recently emerging waste should be visible in the latest week.");
+  assert(intermittent.unusedHours.some((hours) => hours >= 10));
+  assert(intermittent.unusedHours.filter((hours) => hours <= 1.5).length >= 15);
+  assert(growing.last7DaysUnusedHours > total(growing.unusedHours.slice(0, 7)) * 4);
+  assert(deleted.unusedHours.slice(-5).every((hours) => hours === 0));
+  assert.equal(new Set(rows.map((row) => JSON.stringify(row.unusedHours))).size, rows.length,
+    "Reservations must not reuse identical daily histories.");
+  const recentStarts = [rows[4], rows[12], rows[20]].map((row) =>
+    row.unusedHours.findIndex((hours) => hours > 0)
+  );
+  assert.equal(new Set(recentStarts).size, 3, "Emerging waste should start on different days.");
+  const cleanupDates = [rows[2], rows[10], rows[18]].map((row) =>
+    row.unusedHours.findIndex((hours) => hours <= 1)
+  );
+  assert.equal(new Set(cleanupDates).size, 3, "Cleanup should happen on different days.");
+  for (const row of rows) {
+    assert(row.unusedHours.every((hours) => Number.isFinite(hours) && hours >= 0 && hours <= 24));
+    assert(new Set(row.unusedHours).size >= 2, "Every history should vary over time.");
+  }
+});
+
+test("global scope intersects subscriptions, locations, and context for both reports", async () => {
+  const { send, transport } = harness();
+  const catalogue = await (await transport.send("/api/global-filters/catalogue")).json();
+  assert.equal(catalogue.subscriptions.length, 3);
+  const missing = catalogue.contextFields.find((field) => field.fieldKey === "business_unit").values.find((value) => value.value === null);
+  assert.equal(missing.subscriptionCount, 1);
+  const scope = {
+    subscriptionIds: [catalogue.subscriptions[2].value.toUpperCase()],
+    locations: [" WESTEUROPE "],
+    contextFilters: [{ fieldKey: "BUSINESS_UNIT", values: [null] }],
+  };
+  const coverage = await send("/api/odcr/coverage", scope);
+  const usage = await send("/api/odcr_usage/list", scope);
+  assert.equal(coverage.body.count, 7);
+  assert.deepEqual(usage.body.counts, { capacityReservationGroups: 1, capacityReservations: 4 });
+  for (const scope of [
+    { subscriptionIds: [] }, { locations: [] },
+    { contextFilters: [{ fieldKey: "environment", values: ["unknown"] }] },
+    { contextFilters: [{ fieldKey: "unavailable", values: [null] }] },
+  ]) {
+    assert.equal((await send("/api/odcr/coverage", scope)).body.count, 0);
+    assert.equal((await send("/api/odcr_usage/list", scope)).body.count, 0);
+  }
+  assert.equal((await send("/api/odcr/coverage", {
+    contextFilters: [{ fieldKey: "environment", values: [] }],
+  })).status, 400);
+});
+
+test("single and bulk decisions persist, normalize IDs, clear, and reset only demo keys", async () => {
+  const h = harness();
+  const original = (await h.send("/api/odcr/coverage", {})).body.value;
+  const ids = original.slice(0, 2).map((row) => row.id);
+  const change = { resourceIds: [ids[0].toUpperCase() + "/", ids[1]], decision: "required", priority: "high", note: " Local review " };
+  const saved = await h.send("/api/odcr/coverage/decisions", change, "PUT");
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.count, 2);
+  assert.equal(saved.body.value[0].odcrCoverage.note, "Local review");
+  const reload = harness({ storage: h.localStorage });
+  const reloaded = (await reload.send("/api/odcr/coverage", {})).body.value;
+  assert.equal(reloaded[0].odcrCoverage.note, "Local review");
+  assert.equal(reloaded[1].odcrCoverage.priority, "high");
+  assert.deepEqual(reloaded[2], original[2]);
+  const cleared = await reload.send("/api/odcr/coverage/decisions", {
+    resourceIds: [ids[0]], decision: null, priority: null, note: null,
+  }, "PUT");
+  assert.equal(cleared.body.value[0].odcrCoverage.decision, null);
+  assert(cleared.body.value[0].odcrCoverage.updatedAt);
+  h.entries.set("unrelated-project", "keep");
+  h.entries.set(h.transport.preferencesKey, "saved preferences");
+  h.transport.reset();
+  assert.deepEqual([...h.entries], [["unrelated-project", "keep"]]);
+  assert.deepEqual((await h.send("/api/odcr/coverage", {})).body.value, original);
+});
+
+test("invalid decisions do not partially update local state", async () => {
+  const h = harness();
+  const id = generateFixtures().coverage.value[0].id;
+  for (const change of [
+    { resourceIds: [] }, { resourceIds: [id], decision: "required" },
+    { resourceIds: [id], decision: "not_required", priority: "high" },
+    { resourceIds: [id], decision: null, note: "cannot clear with a note" },
+    { resourceIds: [id], decision: "not_required", note: "x".repeat(501) },
+  ]) {
+    assert.equal((await h.send("/api/odcr/coverage/decisions", change, "PUT")).status, 400);
+    assert.equal(h.entries.size, 0);
+  }
+  assert.equal((await h.send("/api/odcr/coverage/decisions", {
+    resourceIds: [id, "/unknown"], decision: "required", priority: "high",
+  }, "PUT")).status, 403);
+  assert.equal(h.entries.size, 0);
+});
+
+test("storage and data-loading failures are explicit and retryable", async () => {
+  const storage = {
+    getItem: () => null,
+    setItem: () => { throw new Error("Storage is full"); },
+    removeItem: () => { throw new Error("Storage is blocked"); },
+  };
+  const h = harness({ storage });
+  const response = await h.send("/api/odcr/coverage/decisions", {
+    resourceIds: [generateFixtures().coverage.value[0].id], decision: "required", priority: "high",
+  }, "PUT");
+  assert.equal(response.status, 500);
+  assert.match(response.body.message, /Storage is full/);
+  assert.equal(h.errors.length, 1);
+  assert.throws(() => h.transport.reset(), /Storage is blocked/);
+  h.localStorage.getItem = () => "{broken";
+  assert.equal((await h.send("/api/odcr/coverage", {})).status, 500);
+  let attempts = 0;
+  const retry = harness({ loadData: async () => {
+    if (++attempts === 1) throw new Error("Missing synthetic data");
+    return generateFixtures();
+  } });
+  assert.equal((await retry.send("/api/odcr/coverage", {})).status, 500);
+  assert.equal((await retry.send("/api/odcr/coverage", {})).body.count, 42);
+});
+
+test("unknown requests never reach the network or load fixtures", async () => {
+  const { transport } = harness({ loadData: async () => { throw new Error("Must not load"); } });
+  for (const [url, method] of [
+    ["/api/settings", "GET"], ["/api/odcr/coverage", "DELETE"],
+    ["https://example.com/api/odcr/coverage", "POST"], ["/.auth/logout", "GET"],
+  ]) {
+    const response = await transport.send(url, { method });
+    assert.equal(response.status, 404);
+    assert.match((await response.json()).message, /Unsupported demo request/);
+  }
+  const identity = await (await transport.send("/api/me")).json();
+  assert.equal(identity.authenticated, false);
+  assert.equal(identity.local, false);
+  assert.equal(identity.capabilities.administer, false);
+});
+
+test("aborting one request does not poison another concurrent fixture reader", async () => {
+  let resolve;
+  const h = harness({ loadData: () => new Promise((done) => { resolve = done; }) });
+  const first = new AbortController();
+  const pending = h.transport.send("/api/odcr/coverage", { method: "POST", body: "{}", signal: first.signal });
+  first.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  const other = h.send("/api/odcr_usage/list", {});
+  resolve(generateFixtures());
+  assert.equal((await other).body.count, 24);
+  await assert.rejects(h.transport.send("/api/me", { signal: first.signal }), { name: "AbortError" });
+});
+
+test("shared HTTP handling preserves production transport, JSON errors, and cancellation", async () => {
+  let call;
+  const h = harness({ fetch: async (url, options) => {
+    call = { url, options };
+    return new Response(JSON.stringify({ value: 1 }), { status: 200 });
+  } });
+  h.load("web\\js\\shared\\transport.js");
+  h.load("web\\js\\shared\\http.js");
+  assert.equal((await vm.runInContext('requestJson("/api/real")', h.context)).value, 1);
+  assert.equal(call.url, "/api/real");
+  h.context.fetch = async () => new Response('{"message":"denied"}', { status: 403 });
+  await assert.rejects(vm.runInContext('requestJson("/api/real")', h.context), /denied \(HTTP 403\)/);
+});
+
+test("demo bootstrap limits routes and isolates frontend preferences", () => {
+  const h = harness();
+  h.context.window.location = { hash: "" };
+  h.context.window.history = { replaceState: (_, __, hash) => { h.context.window.location.hash = hash; } };
+  const index = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+  for (const [, asset] of index.matchAll(/<script(?: defer)? src="([^"]+)"/g)) {
+    if (["alpine.min.js", "echarts.min.js", "js/shared/transport.js"].includes(asset)) continue;
+    h.load(path.join("web", asset));
+  }
+  h.load("demo\\bootstrap.js");
+  const app = vm.runInContext("app()", h.context);
+  for (const hash of ["", "#/settings", "#/settings/app-scope", "#/allocation-events", "#/unknown"]) {
+    h.context.window.location.hash = hash;
+    app.applyRoute(false);
+    assert.equal(h.context.window.location.hash, "#/odcr/coverage");
+    assert.equal(app.page, "vm");
+  }
+  h.context.window.location.hash = "#/odcr/usage";
+  app.applyRoute(false);
+  assert.equal(app.odcrTab, "usage");
+  app.initializePreferences({});
+  assert.match(app._preferenceStorageKey, /^az-capacity\.demo\.v1\./);
+  assert(app.demo.referenceTime);
+});
+
+test("packaged demo serves only static project-site files and rejects broken compositions", async (t) => {
+  const output = buildDemo();
+  assert(!fs.existsSync(path.join(output, "function_app.py")));
+  assert(!fs.existsSync(path.join(output, "demo", "generate-fixtures.js")));
+  const transportPath = path.join(output, "js", "shared", "transport.js");
+  const transport = fs.readFileSync(transportPath, "utf8");
+  try {
+    fs.copyFileSync(path.join(ROOT, "web", "js", "shared", "transport.js"), transportPath);
+    assert.throws(() => validatePackage(output), /Demo transport was not selected/);
+  } finally {
+    fs.writeFileSync(transportPath, transport);
+  }
+  const server = createPreviewServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  assert.equal((await fetch(base)).url, `${base}/az-capa/`);
+  assert.equal((await fetch(`${base}/az-capa/demo/fixtures.json`)).status, 200);
+  assert.equal((await fetch(`${base}/az-capa/icons/virtual-machine.svg`)).status, 200);
+  for (const url of ["/api/me", "/az-capa/api/me", "/az-capa/local.settings.json", "/az-capa/%2e%2e%2fREADME.md"]) {
+    assert.equal((await fetch(base + url)).status, 404);
+  }
+  assert.equal((await fetch(`${base}/az-capa/`, { method: "POST" })).status, 405);
+});

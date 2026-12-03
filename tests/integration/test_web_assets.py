@@ -9,6 +9,22 @@ from functions.web_bp import WEB_DIR, zzz_spa_fallback
 
 
 class WebAssetTests(unittest.TestCase):
+    def test_production_entry_loads_real_transport_before_http_helpers(self):
+        index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        transport = (WEB_DIR / "js" / "shared" / "transport.js").read_text(encoding="utf-8")
+        self.assertLess(index.index('src="js/shared/transport.js"'), index.index('src="js/shared/http.js"'))
+        self.assertIn("return fetch(url, options);", transport)
+        self.assertNotIn("createDemoTransport", transport)
+        self.assertNotIn('src="demo/', index)
+        response = zzz_spa_fallback(func.HttpRequest(
+            method="GET",
+            url="http://localhost/js/shared/transport.js",
+            body=b"",
+            route_params={"path": "js/shared/transport.js"},
+        ))
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(transport.encode("utf-8"), response.get_body().replace(b"\r\n", b"\n"))
+
     def test_alpine_root_uses_automatic_init_only(self):
         index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         root_tag = re.search(r'<div class="layout"[^>]*>', index)

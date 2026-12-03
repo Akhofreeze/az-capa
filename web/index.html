@@ -12,6 +12,7 @@
   <link rel="icon" href="data:," />
   <script src="echarts.min.js"></script>
   <script src="js/shared/resources.js"></script>
+  <script src="js/shared/transport.js"></script>
   <script src="js/shared/http.js"></script>
   <script src="js/shared/tables.js"></script>
   <script src="js/shared/csv.js"></script>
@@ -32,6 +33,7 @@
   <script src="js/features/vm-coverage-charts.js"></script>
   <script src="js/features/coverage-editor.js"></script>
   <script src="app.js"></script>
+  <!-- App extensions -->
   <script defer src="alpine.min.js"></script>
 </head>
 <body>
@@ -40,6 +42,24 @@
     <header class="global-header">
       <div class="header-brand">
         <span>Azure Capacity</span>
+        <template x-if="demo">
+          <div class="demo-indicator" x-data="{ open: false }"
+            @mouseenter="open = true" @mouseleave="if (!$el.contains(document.activeElement)) open = false"
+            @focusin="open = true" @focusout="if (!$el.contains($event.relatedTarget)) open = false"
+            @click.outside="open = false" @keydown.escape.stop="$refs.trigger.focus(); open = false">
+            <button type="button" class="demo-trigger" x-ref="trigger" @click="open = true"
+              :aria-expanded="open" aria-controls="demo-details" aria-label="Demo - synthetic data only">
+              <span class="demo-dot" aria-hidden="true"></span>
+              <span>Demo</span>
+            </button>
+            <section id="demo-details" class="demo-details" x-show="open" role="region" aria-label="Demo details">
+              <strong>Demo - synthetic data only</strong>
+              <span>No Azure connection. Edits stay in this browser.</span>
+              <small x-text="'Demo reference time: ' + formatDateTime(demo.referenceTime)"></small>
+              <button type="button" class="btn ghost" @click="resetDemo()">Reset demo</button>
+            </section>
+          </div>
+        </template>
         <span x-show="user.local" class="environment-badge">Local dev</span>
       </div>
       <div class="header-actions">

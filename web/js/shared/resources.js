@@ -1,6 +1,6 @@
-const GENERIC_RESOURCE_ICON = "/icons/generic-resource.svg";
+const GENERIC_RESOURCE_ICON = "icons/generic-resource.svg";
 const RESOURCE_TYPE_ICONS = Object.freeze({
-  "microsoft.compute/virtualmachines": "/icons/virtual-machine.svg",
+  "microsoft.compute/virtualmachines": "icons/virtual-machine.svg",
 });
 
 function escapeHtml(value) {

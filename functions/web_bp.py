@@ -85,6 +85,7 @@ _ASSETS = {
     "js/features/vm-coverage-charts.js",
     "js/shared/resources.js",
     "js/shared/http.js",
+    "js/shared/transport.js",
     "js/shared/tables.js",
     "js/shared/csv.js",
     "js/shared/business-context.js",
