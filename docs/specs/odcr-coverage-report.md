@@ -6,6 +6,11 @@ Current implemented frontend contract. The unresolved UX questions near the end
 of this document are follow-up refinements, not prerequisites for the current
 report.
 
+The [Uniform VMSS and AKS node pool extension](odcr-coverage-resource-types.md)
+defines the finalized iteration-one target and records tenant discovery.
+It is not implemented; the current contract below remains the baseline for
+preserving existing VM features.
+
 This document records the current ODCR Coverage report and VM table behavior,
 then specifies the report rework. It intentionally does not redesign the
 existing page filters or backend API. Sections for those topics are retained as
