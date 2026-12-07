@@ -4,6 +4,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { once } = require("node:events");
+const { spawnSync } = require("node:child_process");
+const os = require("node:os");
 const { generateFixtures } = require("../generate-fixtures");
 const { buildDemo, validatePackage } = require("../package");
 const { createPreviewServer } = require("../serve");
@@ -48,9 +50,9 @@ test("coherent fixtures feed the actual Coverage and Usage report models", async
   h.load("web\\js\\features\\odcr-usage-model.js");
   const coverage = (await h.send("/api/odcr/coverage", {})).body;
   const usage = (await h.send("/api/odcr_usage/list", {})).body;
-  assert.equal(coverage.count, 42);
+  assert.equal(coverage.count, 54);
   assert.deepEqual(usage.counts, { capacityReservationGroups: 6, capacityReservations: 24 });
-  assert.equal(coverage.value.filter((row) => row.odcrCoverage?.decision === "required").length, 18);
+  assert.equal(coverage.value.filter((row) => row.odcrCoverage?.decision === "required").length, 23);
   assert.equal(coverage.value.filter((row) => row.odcrSupportabilityStatus === "Unsupported").length, 6);
   assert.equal(coverage.value.filter((row) => row.odcrSupportabilityStatus === "Unknown").length, 6);
   assert.equal(usage.metadata.usage.coverageEnd, "2026-12-02");
@@ -61,8 +63,12 @@ test("coherent fixtures feed the actual Coverage and Usage report models", async
   const view = vm.runInContext(`buildCoverageReportViewModel({
     referenceRows: coverage.value, metadata: coverage.metadata, groupBy: "none"
   })`, h.context);
-  assert.equal(view.referenceCount, 42);
-  assert.equal(view.marking.total.markedReferenceCount, 30);
+  assert.equal(view.referenceCount, 54);
+  assert.equal(view.marking.total.markedReferenceCount, 37);
+  assert.equal(view.coverage.total.evaluatedReferenceCount, 42);
+  assert.equal(view.coverage.total.notEvaluatedReferenceCount, 12);
+  assert.equal(view.prerequisites.total.evaluatedReferenceCount, 42);
+  assert.equal(view.prerequisites.total.notEvaluatedReferenceCount, 12);
   const models = vm.runInContext(`buildOdcrUsageModels(
     usage.capacityReservationGroups, usage.capacityReservations, usage.metadata
   )`, h.context);
@@ -73,6 +79,87 @@ test("coherent fixtures feed the actual Coverage and Usage report models", async
   assert.equal(models.groupRows[0].last7DaysUnusedHours, 150);
   for (const row of coverage.value.filter((row) => row.matchingCapacityReservationId)) {
     assert(usage.capacityReservations.some((reservation) => reservation.id === row.matchingCapacityReservationId));
+  }
+});
+
+test("mixed fixtures demonstrate aggregate types, zero scale, zones, warnings, and local filtering", async () => {
+  const h = harness();
+  for (const script of [
+    "js/shared/http.js", "js/shared/resources.js", "js/shared/tables.js",
+    "js/shared/business-context.js", "js/shared/report-model.js",
+    "js/features/coverage-report-model.js", "js/features/vm-coverage.js",
+  ]) h.load(path.join("web", script));
+  const coverage = (await h.send("/api/odcr/coverage", {})).body;
+  const vms = coverage.value.filter((row) => row.resourceType === "microsoft.compute/virtualmachines");
+  const vmss = coverage.value.filter((row) => row.resourceType === "microsoft.compute/virtualmachinescalesets");
+  const pools = coverage.value.filter((row) => row.resourceType === "microsoft.containerservice/managedclusters/agentpools");
+  assert.deepEqual([vms.length, vmss.length, pools.length], [42, 6, 6]);
+  assert.equal(new Set(coverage.value.map((row) => row.id)).size, coverage.count);
+  for (const rows of [vmss, pools]) {
+    assert(rows.some((row) => row.typeDetails.desiredInstanceCount === 0));
+    for (const row of rows) {
+      for (const field of [
+        "reservationStatus", "odcrSupportabilityStatus", "odcrRequirements", "powerState",
+        "reservationCapacity", "reservationAssociatedCount", "reservationAllocatedCount",
+        "isCapacityReservationAllocated", "matchingCapacityReservationId", "matchingCapacityReservationName",
+      ]) assert.equal(row[field], null, `${row.name}: ${field} must remain unevaluated.`);
+    }
+    const zonal = rows.find((row) => row.location === "westeurope");
+    assert.deepEqual(zonal.logicalZones, ["1", "2", "3"]);
+    assert.deepEqual(zonal.physicalZones, ["2", "3", "1"]);
+    assert(rows.some((row) => row.logicalZones.length === 0 && row.physicalZones.length === 0));
+  }
+  for (const row of pools) assert.equal(row.id, `${row.typeDetails.clusterId}/agentpools/${row.name}`);
+  h.context.coverage = coverage;
+  const result = JSON.parse(vm.runInContext(`JSON.stringify((() => {
+    const feature = createVmCoverageFeature();
+    feature.scheduleCoverageReportCharts = () => {};
+    feature.vmMetadata = coverage.metadata;
+    feature.vms = coverage.value;
+    feature.syncVmBusinessContextFilters();
+    feature.seedVmFilterOptions(feature.vms);
+    const types = feature.vmFilters.find((filter) => filter.key === "resourceType");
+    const filtered = types.options.map((type) => {
+      types.selected = [type.value];
+      feature.rebuildVmView();
+      return { type: type.value, table: feature.filteredVms.length, report: feature.coverageReportView.referenceCount,
+        notEvaluated: feature.coverageReportView.coverage.total.notEvaluatedReferenceCount
+          + feature.coverageReportView.unassociation.total.notEvaluatedReferenceCount };
+    });
+    const warnings = coverage.value.filter((row) => row.typeDetails.clusterId).map((row) => !!coverageCrgWarning(row));
+    return { filtered, warnings };
+  })())`, h.context));
+  assert.deepEqual(result.filtered.map((row) => [row.table, row.report]), [[42, 42], [6, 6], [6, 6]]);
+  assert.deepEqual(result.filtered.map((row) => row.notEvaluated), [0, 6, 6]);
+  assert.deepEqual(result.warnings, [false, true, true, true, false, false]);
+  for (const pool of pools) {
+    if (Object.hasOwn(pool.typeDetails, "backingVmssCapacityReservationGroupId")) {
+      assert.match(pool.typeDetails.backingVmssName, /^aks-.*-vmss$/);
+    } else {
+      assert(!Object.hasOwn(pool.typeDetails, "backingVmssName"));
+    }
+  }
+});
+
+test("mixed-resource decisions persist on canonical VM, Uniform VMSS, and pool IDs", async () => {
+  const h = harness();
+  const rows = (await h.send("/api/odcr/coverage", {})).body.value;
+  const types = [...new Set(rows.map((row) => row.resourceType))];
+  const ids = types.map((type) => rows.find((row) => row.resourceType === type).id);
+  const saved = await h.send("/api/odcr/coverage/decisions", {
+    resourceIds: ids.map((id) => id.toUpperCase() + "/"),
+    decision: "required", priority: "low", note: "Synthetic mixed-resource review",
+  }, "PUT");
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.body.value.map((row) => row.resourceId), ids);
+  const reload = harness({ storage: h.localStorage });
+  const reloaded = (await reload.send("/api/odcr/coverage", {})).body.value.filter((row) => ids.includes(row.id));
+  assert.equal(reloaded.length, 3);
+  for (const row of reloaded) {
+    assert.equal(row.odcrCoverage.note, "Synthetic mixed-resource review");
+    assert.equal(row.odcrCoverage.priority, "low");
+    assert.equal(row.odcrCoverage.updatedBy.displayName, "Demo visitor (this browser)");
+    if (row.resourceType !== "microsoft.compute/virtualmachines") assert.equal(row.reservationStatus, null);
   }
 });
 
@@ -120,7 +207,7 @@ test("global scope intersects subscriptions, locations, and context for both rep
   };
   const coverage = await send("/api/odcr/coverage", scope);
   const usage = await send("/api/odcr_usage/list", scope);
-  assert.equal(coverage.body.count, 7);
+  assert.equal(coverage.body.count, 9);
   assert.deepEqual(usage.body.counts, { capacityReservationGroups: 1, capacityReservations: 4 });
   for (const scope of [
     { subscriptionIds: [] }, { locations: [] },
@@ -201,7 +288,7 @@ test("storage and data-loading failures are explicit and retryable", async () =>
     return generateFixtures();
   } });
   assert.equal((await retry.send("/api/odcr/coverage", {})).status, 500);
-  assert.equal((await retry.send("/api/odcr/coverage", {})).body.count, 42);
+  assert.equal((await retry.send("/api/odcr/coverage", {})).body.count, 54);
 });
 
 test("unknown requests never reach the network or load fixtures", async () => {
@@ -270,6 +357,71 @@ test("demo bootstrap limits routes and isolates frontend preferences", () => {
   app.initializePreferences({});
   assert.match(app._preferenceStorageKey, /^az-capacity\.demo\.v1\./);
   assert(app.demo.referenceTime);
+});
+
+test("Windows demo startup confirms occupied-port shutdown before building", { skip: process.platform !== "win32" }, (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "az-capa-demo-start-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.copyFileSync(path.join(ROOT, "start-demo.ps1"), path.join(directory, "start-demo.ps1"));
+  fs.writeFileSync(path.join(directory, "build-demo.ps1"), "Write-Output 'TEST_BUILD'\n");
+  for (const scenario of ["free", "decline", "accept", "stop-fails"]) {
+    const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", `
+      $ErrorActionPreference = 'Stop'
+      $global:occupied = '${scenario}' -ne 'free'
+      function Get-NetTCPConnection {
+        param($State)
+        [pscustomobject]@{ LocalPort = 4199; LocalAddress = '10.0.0.1'; OwningProcess = 998 }
+        if ($global:occupied) {
+          [pscustomobject]@{ LocalPort = 4199; LocalAddress = '::'; OwningProcess = 999 }
+          [pscustomobject]@{ LocalPort = 4199; LocalAddress = '127.0.0.1'; OwningProcess = 999 }
+        }
+      }
+      function Get-Process {
+        param($Id)
+        if ($Id -ne 999) { throw 'Wrong process selected' }
+        [pscustomobject]@{ Id = $Id; ProcessName = 'test-preview' }
+      }
+      function Read-Host {
+        param($Prompt)
+        [Console]::WriteLine("TEST_PROMPT: $Prompt")
+        if ('${scenario}' -eq 'decline') { return '' }
+        return 'yes'
+      }
+      function Stop-Process {
+        param($Id, $Confirm)
+        if ($Id -ne 999 -or $Confirm) { throw 'Unsafe shutdown' }
+        if ('${scenario}' -eq 'stop-fails') { throw 'TEST_ACCESS_DENIED' }
+        [Console]::WriteLine('TEST_STOP')
+        $global:occupied = $false
+      }
+      function Wait-Process { param($InputObject, $Timeout) }
+      function node {
+        param($Server, $Port)
+        if ($Port -ne 4199) { throw 'Wrong preview port' }
+        Write-Output 'TEST_SERVE'
+        $global:LASTEXITCODE = 0
+      }
+      & (Join-Path $env:DEMO_START_TEST_DIR 'start-demo.ps1') -Port 4199
+    `], { encoding: "utf8", env: { ...process.env, DEMO_START_TEST_DIR: directory }, timeout: 30000 });
+    assert.ifError(result.error);
+    if (scenario === "stop-fails") {
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /TEST_ACCESS_DENIED/);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+    }
+    if (scenario !== "free") {
+      assert.match(result.stdout, /Port 4199 is already used by test-preview \(PID 999\)/);
+      assert.equal(result.stdout.match(/TEST_PROMPT/g)?.length, 1);
+    }
+    if (["free", "accept"].includes(scenario)) {
+      assert.match(result.stdout, /TEST_BUILD[\s\S]*TEST_SERVE/);
+      if (scenario === "accept") assert.match(result.stdout, /TEST_STOP[\s\S]*TEST_BUILD/);
+    } else {
+      assert.doesNotMatch(result.stdout, /TEST_STOP|TEST_BUILD|TEST_SERVE/);
+      if (scenario === "decline") assert.match(result.stdout, /startup cancelled/);
+    }
+  }
 });
 
 test("packaged demo serves only static project-site files and rejects broken compositions", async (t) => {

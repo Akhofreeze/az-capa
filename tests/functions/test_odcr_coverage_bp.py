@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -61,6 +62,54 @@ class VmEndpointTests(unittest.TestCase):
     def _scope(self, subscriptions=("sub-a", "sub-b"), locations=()):
         return ResolvedAppScope(ConfiguredAppScope(MODE_ALL, (), locations), subscriptions)
 
+    def test_mixed_inventory_reconciles_before_filters_and_never_enriches_aggregates(self):
+        fixture = json.loads((Path(__file__).parents[1] / "fixtures" / "odcr-resource-inventory.json").read_text())
+        vm_id = "/subscriptions/sub-a/resourcegroups/application/providers/microsoft.compute/virtualmachines/vm"
+
+        def graph(query, token, **kwargs):
+            self.assertEqual("caller-token", token)
+            if "'microsoft.compute/virtualmachines'" in query:
+                if "resourceGroup in~ ('clusters')" in query:
+                    return []
+                return [{"id": vm_id, "subscriptionId": "sub-a", "resourceGroup": "application",
+                         "logicalZone": "1", "location": "swedencentral"}]
+            if "'microsoft.compute/virtualmachinescalesets'" in query:
+                self.assertNotIn("resourceGroup in~", query)
+                return fixture["vmss"]
+            if "'microsoft.containerservice/managedclusters'" in query:
+                return fixture["pools"]
+            return fixture["reservations"]
+
+        def enrich_skus(rows):
+            self.assertTrue(all(row["id"] == vm_id for row in rows))
+            return rows
+
+        with (
+            patch("functions.odcr_coverage_bp.identity.for_user_action",
+                  return_value=SimpleNamespace(get_token=lambda: "caller-token", source="test")),
+            patch("functions.odcr_coverage_bp.identity.for_backend_operation"),
+            patch("functions.odcr_coverage_bp.resolve_app_scope", return_value=self._scope(("sub-a",))),
+            patch("services.odcr_resource_inventory.run_graph_query", side_effect=graph),
+            patch("functions.odcr_coverage_bp.zone_mapping.pipeline.get_mappings",
+                  return_value={("sub-a", "swedencentral"): fixture["zoneMapping"]}),
+            patch("functions.odcr_coverage_bp.compute_skus.pipeline.enrich_vm_rows", side_effect=enrich_skus),
+            patch("services.odcr_coverage._fetch_reservation_instance_view") as fetch,
+            patch("functions.odcr_coverage_bp.odcr_coverage_decisions.get_for_subscriptions", return_value={}),
+        ):
+            response = vm_list(SimpleNamespace(url="http://localhost/api/odcr/coverage"))
+            filtered = vm_list(SimpleNamespace(url="http://localhost/api/odcr/coverage?resourceGroup=clusters"))
+        self.assertEqual(200, response.status_code)
+        body = json.loads(response.get_body())
+        self.assertEqual(4, body["metadata"]["schemaVersion"])
+        self.assertEqual(3, body["count"])
+        self.assertEqual(1, json.loads(filtered.get_body())["count"])
+        pool = next(row for row in body["value"] if row["resourceType"].endswith("/agentpools"))
+        self.assertEqual("backing", pool["typeDetails"]["backingVmssCapacityReservationGroupName"])
+        self.assertIsNone(pool["capacityReservationGroupId"])
+        self.assertIsNone(pool["odcrRequirements"])
+        self.assertIsNone(pool["reservationAllocatedCount"])
+        fetch.assert_not_called()
+
     @staticmethod
     def _vm_query(run_graph_query):
         return next(
@@ -92,7 +141,7 @@ class VmEndpointTests(unittest.TestCase):
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
     @patch("functions.odcr_coverage_bp.odcr_coverage_decisions.get_for_subscriptions", return_value={})
-    @patch("functions.odcr_coverage_bp.run_graph_query", return_value=[])
+    @patch("services.odcr_resource_inventory.run_graph_query", return_value=[])
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     def test_post_body_applies_only_subscription_scope(
         self, for_user_action, run_graph_query, _coverage, _backend, resolve_scope
@@ -119,7 +168,7 @@ class VmEndpointTests(unittest.TestCase):
 
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     def test_post_explicit_empty_subscription_scope_fails_closed(
         self, for_user_action, run_graph_query, _backend, resolve_scope
@@ -142,7 +191,7 @@ class VmEndpointTests(unittest.TestCase):
     @patch("functions.odcr_coverage_bp.compute_skus.pipeline.enrich_vm_rows", side_effect=lambda rows: rows)
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     def test_coverage_storage_error_fails_list_closed(
         self, for_user_action, run_graph_query, _backend, resolve_scope, _enrich, _coverage
@@ -162,7 +211,7 @@ class VmEndpointTests(unittest.TestCase):
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
     @patch("functions.odcr_coverage_bp.odcr_coverage_decisions.get_for_subscriptions")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     @patch("functions.odcr_coverage_bp.compute_skus.pipeline.enrich_vm_rows")
     def test_repeated_parameters_reach_query_builder(
@@ -172,7 +221,9 @@ class VmEndpointTests(unittest.TestCase):
         for_user_action.return_value = SimpleNamespace(get_token=lambda: "token", source="test")
         resolve_app_scope.return_value = self._scope()
         get_coverage.return_value = {}
-        run_graph_query.return_value = [{"id": "/vm/1"}]
+        run_graph_query.side_effect = lambda query, *_args, **_kwargs: (
+            [{"id": "/vm/1"}] if "'microsoft.compute/virtualmachines'" in query else []
+        )
         enrich_skus.side_effect = lambda rows: [
             {**row, "capacityReservationSupported": True} for row in rows
         ]
@@ -216,18 +267,21 @@ class VmEndpointTests(unittest.TestCase):
     @patch("functions.odcr_coverage_bp.compute_skus.pipeline.enrich_vm_rows")
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     def test_sku_lookup_error_returns_vm_with_unknown_supportability(
         self, for_user_action, run_graph_query, _for_backend_operation, resolve_app_scope, enrich_skus
     ):
         for_user_action.return_value = SimpleNamespace(get_token=lambda: "token", source="test")
         resolve_app_scope.return_value = self._scope()
-        run_graph_query.return_value = [{
+        vm_rows = [{
             "id": "/vm/1",
             "vmSize": "Standard_D2s_v5",
             "location": "eastus",
         }]
+        run_graph_query.side_effect = lambda query, *_args, **_kwargs: (
+            vm_rows if "'microsoft.compute/virtualmachines'" in query else []
+        )
         enrich_skus.side_effect = lambda rows: [
             {
                 **row,
@@ -254,7 +308,7 @@ class VmEndpointTests(unittest.TestCase):
 
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     def test_blank_parameter_is_unrestricted(
         self, for_user_action, run_graph_query, _for_backend_operation, resolve_app_scope
@@ -273,7 +327,7 @@ class VmEndpointTests(unittest.TestCase):
 
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     def test_invalid_enum_returns_400_without_querying_graph(
         self, for_user_action, run_graph_query, for_backend_operation, resolve_app_scope
@@ -290,7 +344,7 @@ class VmEndpointTests(unittest.TestCase):
         resolve_app_scope.assert_not_called()
 
     @patch("functions.odcr_coverage_bp.enrich_vm_reservation_lifecycle")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
@@ -323,7 +377,7 @@ class VmEndpointTests(unittest.TestCase):
     @patch("functions.odcr_coverage_bp.compute_skus.pipeline.enrich_vm_rows", side_effect=lambda rows: rows)
     @patch("functions.odcr_coverage_bp.enrich_vm_reservation_lifecycle")
     @patch("functions.odcr_coverage_bp.zone_mapping.pipeline.get_mappings")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
@@ -336,7 +390,7 @@ class VmEndpointTests(unittest.TestCase):
         resolve_scope.return_value = self._scope(("vm-sub",), ("eastus",))
 
         def graph_result(query, _token, **_kwargs):
-            if "microsoft.compute/virtualmachines" in query:
+            if "'microsoft.compute/virtualmachines'" in query:
                 return [{
                     "id": "/vm/1",
                     "subscriptionId": "vm-sub",
@@ -345,6 +399,8 @@ class VmEndpointTests(unittest.TestCase):
                     "vmSize": "Standard_D2s_v5",
                     "capacityReservationGroupId": group_id,
                 }]
+            if "capacityreservationgroups/capacityreservations" not in query:
+                return []
             return [
                 {
                     "capacityReservationGroupId": group_id,
@@ -389,7 +445,7 @@ class VmEndpointTests(unittest.TestCase):
         response = vm_list(SimpleNamespace(url="http://localhost/api/odcr/coverage"))
 
         self.assertEqual(200, response.status_code)
-        self.assertEqual(2, run_graph_query.call_count)
+        self.assertEqual(4, run_graph_query.call_count)
         self.assertTrue(all(call.args[1] == "user-token" for call in run_graph_query.call_args_list))
         vm_call = next(
             call for call in run_graph_query.call_args_list
@@ -404,7 +460,7 @@ class VmEndpointTests(unittest.TestCase):
         get_mappings.assert_called_once_with({("vm-sub", "eastus"), ("cr-sub", "eastus")})
         body = json.loads(response.get_body())
         vm = body["value"][0]
-        self.assertEqual("eastus-az2", vm["physicalZone"])
+        self.assertEqual(["eastus-az2"], vm["physicalZones"])
         self.assertEqual("group", vm["capacityReservationGroupName"])
         self.assertEqual({"environment": None}, vm["businessContext"])
         self.assertEqual(
@@ -415,7 +471,7 @@ class VmEndpointTests(unittest.TestCase):
         self.assertEqual("vm-sub", enrich_context.call_args.args[0][0]["subscriptionId"])
 
     @patch("functions.odcr_coverage_bp.enrich_vm_reservation_lifecycle")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("services.odcr_resource_inventory.run_graph_query")
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")

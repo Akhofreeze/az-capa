@@ -12,6 +12,8 @@ from functions.web_bp import WEB_DIR
 class ReportModelTests(unittest.TestCase):
     def run_model_scenario(self, scenario: str, scripts: list[str] | None = None) -> dict:
         script_paths = scripts or ["js/shared/report-model.js"]
+        if "js/features/vm-coverage.js" in script_paths and "js/shared/resources.js" not in script_paths:
+            script_paths = ["js/shared/resources.js", *script_paths]
         if "js/shared/http.js" in script_paths:
             script_paths = ["js/shared/transport.js", *script_paths]
         script_loaders = "\n".join(
@@ -31,6 +33,258 @@ const vm = require("vm");
             text=True,
         )
         return json.loads(result.stdout)
+
+    def test_coverage_null_domains_remain_independent_and_denominators_are_evaluated(self):
+        result = self.run_model_scenario("""
+const rows = [
+  { id: 1, reservationStatus: "Not associated", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
+  { id: 2, reservationStatus: null, odcrSupportabilityStatus: null, odcrRequirements: null },
+  { id: 3, reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: null, odcrRequirements: null },
+  { id: 4, reservationStatus: null, odcrSupportabilityStatus: "Unsupported",
+    odcrRequirements: [{ key: "size", status: "Failed" }] },
+];
+const metadata = { odcrRequirements: { defaultStatus: "Passed", definitions: [{ key: "size" }] } };
+const view = buildCoverageReportViewModel({ referenceRows: rows, metadata, groupBy: "none" });
+const match = createCoverageReportFacetMatchers({ groupDescriptor: () => ({}), metadata });
+console.log(JSON.stringify({
+  association: rows.map(coverageReportAssociation),
+  requirements: rows.map((row) => coverageReportRequirementStatus(row, "size", metadata)),
+  coverage: view.coverage.total, prerequisites: view.prerequisites.total,
+  details: view.coverageDetails.rows, issues: view.prerequisiteIssues.rows,
+  notAssociated: rows.filter((row) => match.association(row, "not_associated")).map((row) => row.id),
+  supported: rows.filter((row) => match.prerequisiteStatus(row, "Supported")).map((row) => row.id),
+  reservationNotEvaluated: rows.filter((row) => match.reservationStatus(row, "not_evaluated")).map((row) => row.id),
+  prerequisiteNotEvaluated: rows.filter((row) => match.prerequisiteStatus(row, "not_evaluated")).map((row) => row.id),
+}));
+""", scripts=["js/features/coverage-report-model.js"])
+        self.assertEqual(["not_associated", "not_evaluated", "assigned", "not_evaluated"], result["association"])
+        self.assertEqual(["Passed", None, None, "Failed"], result["requirements"])
+        self.assertEqual(2, result["coverage"]["evaluatedReferenceCount"])
+        self.assertEqual(2, result["coverage"]["notEvaluatedReferenceCount"])
+        self.assertEqual(50, result["coverage"]["assignedPercent"])
+        self.assertEqual(2, result["prerequisites"]["evaluatedReferenceCount"])
+        self.assertFalse(result["prerequisites"]["fullySupported"])
+        self.assertEqual(50, result["prerequisites"]["statuses"]["Supported"]["percent"])
+        self.assertEqual([1], result["notAssociated"])
+        self.assertEqual([1], result["supported"])
+        self.assertEqual(1, result["issues"][0]["referenceCount"])
+        unavailable = next(row for row in result["details"] if row["key"] == "not_evaluated")
+        self.assertEqual(2, unavailable["referenceCount"])
+        self.assertEqual("Not evaluated", unavailable["label"])
+        self.assertEqual([2, 4], result["reservationNotEvaluated"])
+        self.assertEqual([2, 3], result["prerequisiteNotEvaluated"])
+
+    def test_coverage_pie_selection_tracks_report_facets_and_clears(self):
+        result = self.run_model_scenario("""
+const echarts = require(require("path").join(process.cwd(), "web", "echarts.min.js"));
+const ODCR_CHART_PALETTE = ["#3fb950", "#8b949e"];
+const rows = [
+  { reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported",
+    odcrRequirements: [], odcrCoverage: { decision: "required", priority: "high" } },
+  { reservationStatus: "Not associated", odcrSupportabilityStatus: "Unsupported",
+    odcrRequirements: [], odcrCoverage: { decision: "not_required" } },
+  { reservationStatus: null, odcrSupportabilityStatus: null, odcrRequirements: null },
+];
+const feature = createVmCoverageChartsFeature();
+feature.odcrTab = "coverage";
+const rendered = {};
+feature.coverageChartAdapter = (name) => ({
+  render: (_, option) => { rendered[name] = option; }, clear: () => {},
+});
+let active = null;
+feature.coverageFacetSelected = (facet, value) => active?.[0] === facet && active?.[1] === value;
+const checks = [];
+for (const mode of ["none", "subscription"]) {
+  feature.coverageReportGroupBy = mode;
+  feature.coverageReportView = buildCoverageReportViewModel({
+    referenceRows: rows, groupBy: mode,
+    groupDescriptor: () => ({ key: "s", label: "Subscription", missing: false }),
+  });
+  for (const [name, facet, key] of [
+    ["coverage", "association", "assigned"],
+    ["coverage", "association", "not_evaluated"],
+    ["unassociation", "association", "not_evaluated"],
+    ["prerequisites", "prerequisiteStatus", "Supported"],
+    ["prerequisites", "prerequisiteStatus", "not_evaluated"],
+    ["marking", "marking", "marked"],
+    ["details", "reservationStatus", "not_evaluated"],
+  ]) {
+    const chartName = mode !== "none" && name !== "details" ? name + "Grouped" : name;
+    const chart = echarts.init(null, null, { renderer: "svg", ssr: true, width: 240, height: 240 });
+    try {
+      active = [facet, key];
+      feature.renderCoverageReportCharts();
+      const option = rendered[chartName];
+      const index = option.series[0].data.findIndex((item) => item.key === key);
+      if (index < 0) throw new Error("Missing selectable slice");
+      chart.setOption({ ...option, animation: false }, { notMerge: true });
+      const selected = chart.getModel().getSeriesByIndex(0).isSelected(index);
+      active = null;
+      feature.renderCoverageReportCharts();
+      chart.setOption({ ...rendered[chartName], animation: false }, { notMerge: true });
+      const cleared = !chart.getModel().getSeriesByIndex(0).isSelected(index);
+      checks.push({ mode, name, key, selected, cleared });
+    } finally {
+      chart.dispose();
+    }
+  }
+}
+console.log(JSON.stringify(checks));
+""", scripts=["js/shared/resources.js", "js/features/coverage-report-model.js",
+              "js/features/vm-coverage-charts.js"])
+        self.assertEqual(14, len(result))
+        for check in result:
+            with self.subTest(mode=check["mode"], chart=check["name"], key=check["key"]):
+                self.assertTrue(check["selected"])
+                self.assertTrue(check["cleared"])
+
+    def test_aks_crg_warning_requires_comparison_evidence_and_compares_ids_not_names(self):
+        result = self.run_model_scenario("""
+const cases = [
+  ["A", "A"], ["a", "A"], [null, null], [null, "B"], ["A", "B"], ["A", null],
+];
+const warnings = cases.map(([pool, backing]) => coverageCrgWarning({
+  capacityReservationGroupId: pool, capacityReservationGroupName: "Pool name",
+  typeDetails: { backingVmssCapacityReservationGroupId: backing,
+    backingVmssCapacityReservationGroupName: "Backing name", backingVmssName: "aks-system-vmss" },
+}));
+warnings.push(coverageCrgWarning({ capacityReservationGroupId: "A", typeDetails: {} }));
+console.log(JSON.stringify(warnings));
+""", scripts=["js/features/vm-coverage.js"])
+        self.assertEqual([False, False, False, True, True, True, False], [bool(item) for item in result])
+        heading = "Capacity Reservation Group configurations differ between AKS node pool and VMSS."
+        self.assertEqual(f"{heading}\nNode pool CRG: None\nVMSS CRG: B (aks-system-vmss)", result[3])
+        self.assertEqual(f"{heading}\nNode pool CRG: A\nVMSS CRG: B (aks-system-vmss)", result[4])
+        self.assertEqual(f"{heading}\nNode pool CRG: A\nVMSS CRG: None (aks-system-vmss)", result[5])
+
+    def test_mixed_coverage_type_zone_flexible_search_export_and_bulk_edit(self):
+        result = self.run_model_scenario("""
+(async () => {
+const feature = Object.assign(createVmCoverageFeature(), createCoverageEditorFeature());
+feature.scheduleCoverageReportCharts = () => {};
+feature.notify = () => {};
+feature.vmMetadata = { businessContext: { fields: {} }, odcrRequirements: { definitions: [] } };
+const base = { subscriptionId: "s", resourceGroup: "rg", location: "region", vmSize: "size",
+  logicalZones: ["1", "3"], physicalZones: ["az3", "az1"], odcrCoverage: null };
+feature.vms = [
+  { ...base, id: "vm", name: "vm", resourceType: COVERAGE_RESOURCE_TYPES[0].value,
+    typeDetails: { isVmssFlexible: false }, reservationStatus: "Not associated", odcrRequirements: [],
+    odcrSupportabilityStatus: "Supported", matchingCapacityReservationId: "/cr/id",
+    matchingCapacityReservationName: "VM reservation" },
+  { ...base, id: "vmss", name: "scale-set", resourceType: COVERAGE_RESOURCE_TYPES[1].value,
+    typeDetails: { desiredInstanceCount: 0 }, reservationStatus: null, odcrRequirements: null },
+  { ...base, id: "pool", name: "system", resourceType: COVERAGE_RESOURCE_TYPES[2].value,
+    typeDetails: { clusterName: "cluster", desiredInstanceCount: 0 }, reservationStatus: null,
+    odcrRequirements: null },
+];
+feature.seedVmFilterOptions(feature.vms);
+feature.rebuildVmView();
+const all = { ids: feature.filteredVms.map((row) => row.id),
+  population: feature.coverageReportView.referenceCount };
+const types = feature.vmFilters.find((filter) => filter.key === "resourceType");
+types.selected = [COVERAGE_RESOURCE_TYPES[2].value];
+feature.rebuildVmView();
+const pools = { ids: feature.filteredVms.map((row) => row.id), count: feature.coverageReportView.referenceCount };
+feature.clearCoverageReportSelections();
+const typesRetained = [...types.selected];
+feature.resetLocalVmFilters();
+const zones = feature.vmFilters.find((filter) => filter.key === "deploymentType");
+zones.selected = ["Zone 3"];
+feature.rebuildVmView();
+const anyZone = feature.filteredVms.length;
+feature.resetLocalVmFilters();
+feature.vmFilters.find((filter) => filter.key === "vmssFlexible").selected = [false];
+feature.rebuildVmView();
+const nonFlexible = feature.filteredVms.map((row) => row.id);
+feature.resetLocalVmFilters();
+feature.onVmSearchInput("cluster / system");
+const searched = feature.filteredVms.map((row) => row.id);
+feature.resetLocalVmFilters();
+feature.onVmSearchInput("Log Zone 3");
+const searchedZone = feature.filteredVms.map((row) => row.id);
+feature.resetLocalVmFilters();
+feature.onVmSearchInput("Log Zone 1, 3");
+const searchedZoneList = feature.filteredVms.map((row) => row.id);
+feature.resetLocalVmFilters();
+let exported;
+global.downloadCsv = (name, columns, rows) => { exported = { name, rows: rows.map((row) =>
+  Object.fromEntries(columns.map(([key, value]) => [key, value(row)]))) }; };
+feature.exportVmsCsv();
+global.requestJson = async (_url, options) => {
+  const body = JSON.parse(options.body);
+  return { value: body.resourceIds.map((resourceId) => ({ resourceId, odcrCoverage: {
+    decision: body.decision, priority: body.priority, updatedBy: { displayName: "Editor" },
+    updatedAt: "2026-12-07T10:00:00Z",
+  } })) };
+};
+feature.openCoverageEditorForVms(feature.vms);
+feature.selectCoverageDecision("required");
+await feature.saveCoverageDecision();
+console.log(JSON.stringify({ all, pools, typesRetained, anyZone, nonFlexible, searched, searchedZone, searchedZoneList, exported,
+  filterOrder: feature.vmFilters.map((filter) => filter.key),
+  decisions: feature.vms.map((row) => row.odcrCoverage),
+  flexible: feature.vms.map((row) => feature.vmFlexibleText(row)),
+  allocation: feature.reservationAllocationText(feature.vms[1]),
+}));
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""", scripts=[
+            "js/shared/http.js", "js/shared/tables.js", "js/shared/resources.js",
+            "js/shared/business-context.js", "js/shared/report-model.js",
+            "js/features/coverage-report-model.js", "js/features/vm-coverage.js",
+            "js/features/coverage-editor.js",
+        ])
+        self.assertEqual(3, result["all"]["population"])
+        self.assertEqual(
+            result["filterOrder"].index("deploymentType") + 1,
+            result["filterOrder"].index("resourceType"),
+        )
+        self.assertEqual({"ids": ["pool"], "count": 1}, result["pools"])
+        self.assertEqual(["microsoft.containerservice/managedclusters/agentpools"], result["typesRetained"])
+        self.assertEqual(3, result["anyZone"])
+        self.assertEqual(["vm"], result["nonFlexible"])
+        self.assertEqual(["pool"], result["searched"])
+        self.assertEqual(["vm", "vmss", "pool"], result["searchedZone"])
+        self.assertEqual(["vm", "vmss", "pool"], result["searchedZoneList"])
+        self.assertEqual(["No", "Not applicable", "Not applicable"], result["flexible"])
+        self.assertEqual("Not implemented", result["allocation"])
+        self.assertEqual("VM reservation", result["exported"]["rows"][0]["Capacity reservation"])
+        self.assertEqual("Log Zone 1, 3", result["exported"]["rows"][0]["Deployment"])
+        self.assertEqual("cluster / system", result["exported"]["rows"][2]["Name"])
+        self.assertTrue(all(item["updatedBy"]["displayName"] == "Editor" for item in result["decisions"]))
+
+    def test_coverage_warning_tooltip_fits_viewport_and_follows_focus_scrolling(self):
+        result = self.run_model_scenario("""
+global.window = { innerWidth: 390, innerHeight: 300 };
+const feature = createVmCoverageFeature();
+const pending = [];
+feature.$nextTick = (callback) => pending.push(callback);
+let height = 250;
+feature.$refs = { coverageCrgTooltip: { getBoundingClientRect: () => ({ height }) } };
+const rect = { left: 360, right: 378, top: 240, bottom: 258 };
+const anchor = { getBoundingClientRect: () => rect };
+feature.showCoverageCrgTooltip({ id: "pool", capacityReservationGroupId: null,
+  typeDetails: { backingVmssCapacityReservationGroupId: "/backing" } }, anchor);
+pending.shift()();
+const first = { left: feature.coverageCrgTooltip.left,
+  top: feature.coverageCrgTooltip.top - height,
+  bottom: feature.coverageCrgTooltip.top };
+rect.top = 60;
+rect.bottom = 78;
+height = 100;
+feature.positionCoverageCrgTooltip();
+const moved = { top: feature.coverageCrgTooltip.top, above: feature.coverageCrgTooltip.showAbove };
+feature.hideCoverageCrgTooltip();
+pending.forEach((callback) => callback());
+const dismissed = feature.coverageCrgTooltip === null;
+feature.showCoverageCrgTooltip({ id: "unresolved", typeDetails: {} }, anchor);
+console.log(JSON.stringify({ first, moved, dismissed, noWarning: feature.coverageCrgTooltip === null }));
+""", scripts=["js/shared/http.js", "js/features/vm-coverage.js"])
+        self.assertGreaterEqual(result["first"]["left"], 12)
+        self.assertGreaterEqual(result["first"]["top"], 12)
+        self.assertLessEqual(result["first"]["bottom"], 288)
+        self.assertEqual({"top": 86, "above": False}, result["moved"])
+        self.assertTrue(result["dismissed"])
+        self.assertTrue(result["noWarning"])
 
     def test_business_context_fields_unwrap_generation_metadata(self):
         result = self.run_model_scenario("""
@@ -521,19 +775,23 @@ console.log(JSON.stringify({
     def test_deployment_labels_follow_zone_display_mode(self):
         result = self.run_model_scenario("""
 const feature = createVmCoverageFeature();
-const zonal = { logicalZone: "1", physicalZone: "3" };
-const unresolved = { logicalZone: "2", physicalZone: null };
-const regional = { logicalZone: null, physicalZone: null };
-const logical = [zonal, unresolved, regional].map((row) => ({
+const zonal = { logicalZones: ["1"], physicalZones: ["3"] };
+const unresolved = { logicalZones: ["2"], physicalZones: null };
+const regional = { logicalZones: [], physicalZones: [] };
+const multi = { logicalZones: ["3", "1", "2"], physicalZones: ["2", "3", "1"] };
+const numbered = { logicalZones: ["10", "2", "1"], physicalZones: ["2", "10", "1"] };
+const rows = [zonal, unresolved, regional, multi, numbered];
+const before = JSON.stringify(rows);
+const logical = rows.map((row) => ({
   filter: feature.deploymentFilterValue(row),
   display: feature.deploymentDisplay(row),
 }));
 feature.zoneDisplayMode = "physical";
-const physical = [zonal, unresolved, regional].map((row) => ({
+const physical = rows.map((row) => ({
   filter: feature.deploymentFilterValue(row),
   display: feature.deploymentDisplay(row),
 }));
-console.log(JSON.stringify({ logical, physical }));
+console.log(JSON.stringify({ logical, physical, unchanged: JSON.stringify(rows) === before }));
 """, scripts=[
             "js/shared/resources.js",
             "js/shared/http.js",
@@ -545,6 +803,8 @@ console.log(JSON.stringify({ logical, physical }));
                 {"filter": "Zone 1", "display": "Log Zone 1"},
                 {"filter": "Zone 2", "display": "Log Zone 2"},
                 {"filter": "Regional", "display": "Regional"},
+                {"filter": "Zone 1, Zone 2, Zone 3", "display": "Log Zone 1, 2, 3"},
+                {"filter": "Zone 1, Zone 2, Zone 10", "display": "Log Zone 1, 2, 10"},
             ],
             result["logical"],
         )
@@ -553,9 +813,12 @@ console.log(JSON.stringify({ logical, physical }));
                 {"filter": "Zone 3", "display": "Phy Zone 3"},
                 {"filter": "Unresolved", "display": "Unresolved"},
                 {"filter": "Regional", "display": "Regional"},
+                {"filter": "Zone 1, Zone 2, Zone 3", "display": "Phy Zone 1, 2, 3"},
+                {"filter": "Zone 1, Zone 2, Zone 10", "display": "Phy Zone 1, 2, 10"},
             ],
             result["physical"],
         )
+        self.assertTrue(result["unchanged"])
 
     def test_report_pagination_clamps_pages_and_slices_rows(self):
         result = self.run_model_scenario("""

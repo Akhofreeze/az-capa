@@ -4,7 +4,9 @@
 
 Current API and persistence contract.
 
-ODCR coverage decisions are shared manual planning inputs attached to VM resource IDs. They are independent from the automated ODCR eligibility and reservation lifecycle statuses.
+ODCR coverage decisions are shared manual planning inputs attached to canonical VM,
+Uniform VMSS or AKS agent-pool resource IDs. They are independent from automated
+ODCR eligibility and reservation lifecycle statuses.
 
 ## Values
 
@@ -16,13 +18,15 @@ Notes are optional, trimmed, and limited to 500 characters. A VM has no default 
 
 ## API
 
-`PUT /api/odcr/coverage/decisions` applies one set of values to every resource ID in `resourceIds`. The array accepts 1 to 500 IDs and removes case-insensitive duplicates. The current UI sends one VM at a time; the contract already supports a future mass-edit UI.
+`PUT /api/odcr/coverage/decisions` applies one set of values to every resource ID in `resourceIds`. The array accepts 1 to 500 IDs and removes case-insensitive duplicates. The UI supports individual and mixed-resource bulk edits.
 
 Before writing, the API requires every resource ID to:
 
-- be a syntactically valid standalone VM ARM resource ID;
-- belong to the configured application subscription scope; and
-- be returned by Azure Resource Graph using the signed-in user's ARM token.
+- be one of the three exact supported ARM resource ID shapes;
+- belong to the configured application subscription/location scope; and
+- be visible through caller-token ARG. Pools are validated through their visible
+  cluster and exact supported profile name. Uniform VMSS parents must not resolve
+  as pool backing aliases under the same ownership rules as listing.
 
 If any VM fails validation or visibility checks, no write is attempted. Table writes use last-write-wins semantics. A transaction is atomic within one subscription partition and up to 100 entities; a request spanning subscriptions can partially succeed if a later Table Storage transaction fails and may be retried safely.
 
@@ -31,10 +35,16 @@ If any VM fails validation or visibility checks, no write is attempted. Table wr
 The table name is configured by `ODCR_COVERAGE_DECISIONS_TABLE_NAME` and defaults to `OdcrCoverageDecisions`.
 
 - `PartitionKey`: normalized subscription ID.
-- `RowKey`: SHA-256 of the normalized full VM resource ID.
+- `RowKey`: SHA-256 of the normalized full canonical resource ID (existing VM keys unchanged).
 - Current values: resource ID, decision, priority, and note.
 - Latest audit: editor tenant ID, object ID, display name, and UTC update time.
 
 Clearing writes a `cleared` tombstone. The VM is returned as unmarked, while the identity and time of the clearing action remain available. This is a latest-editor audit record, not append-only change history.
 
 `GET /api/odcr/coverage` joins this shared state into each row as `odcrCoverage`. A VM with no stored input has `odcrCoverage: null`; a cleared VM has `odcrCoverage.decision: null` plus its latest audit metadata.
+
+No persisted-format or browser-preference migration is required. Deploy API and
+UI together. Decisions never move automatically between unresolved VMSS and pool
+IDs. Backing replacement does not change a pool key; a differently named pool
+has a new key. Recreating a resource at the same ARM address can expose its old
+decision. Any transfer or cleanup requires separately approved migration work.

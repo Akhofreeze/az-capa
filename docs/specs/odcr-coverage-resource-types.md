@@ -3,17 +3,17 @@
 ## Status
 
 Implementation specification, finalized for iteration one on 2026-12-07.
-Not implemented. Existing VM features remain unchanged; the response contract
-and its frontend consumers change together. No dual-schema compatibility layer
-is required. Later aggregate evaluation is explicitly outside iteration one.
+Iteration one is implemented with schema 4 and coordinated API/frontend consumers.
+Existing VM evaluation remains unchanged; aggregate evaluation is explicitly
+outside iteration one. No dual-schema compatibility layer is provided.
 
 Original-tenant discovery and the approved test-tenant lab were completed on
 2026-12-04. No application code was changed. All billable lab resources were
 removed; execution and cleanup evidence is recorded in the validation plan.
 
 This extends [ODCR Coverage Report](odcr-coverage-report.md) and
-[ODCR coverage decisions](odcr-coverage-decisions.md). Those documents still
-describe the implemented VM-only contract.
+[ODCR coverage decisions](odcr-coverage-decisions.md), preserving their existing
+VM behavior under the aligned mixed-resource contract.
 
 The [Azure validation plan](../planning/odcr-coverage-resource-validation.md)
 defines controlled creation/update experiments for the unresolved properties.
@@ -198,8 +198,9 @@ indexing-latency guarantees.
 
 The [validation record](../planning/odcr-coverage-resource-validation.md)
 contains outcomes, execution exceptions, deferred cases, and cleanup status.
-Application rendering, decision writes, and dashboard behavior remain untested
-until implementation.
+Repository-owned sanitized fixtures validate rendering helpers, mixed-resource
+decisions, dashboard populations, and preservation of VM behavior without Azure
+provisioning. These tests are not additional Azure lifecycle evidence.
 
 ## Executed ARG queries
 
@@ -342,7 +343,7 @@ mechanism in iteration one.
 ### Aligned response contract
 
 Keep `{ "count", "metadata", "value" }`, with
-`metadata.schemaVersion: 4` (currently 3). Response metadata remains shared;
+`metadata.schemaVersion: 4`. Response metadata remains shared;
 `typeDetails` contains only resource-specific fields actually used by the UI.
 Normalized ARM IDs remain the decision keys. The following synthetic example
 is a Uniform VMSS row, not an observed application response:
@@ -385,15 +386,15 @@ All supported types use those common fields. Only `typeDetails` differs:
 | --- | --- | --- |
 | VM | `{ "isVmssFlexible": false }` (true for Flexible members) | Preserve the existing VM-specific filter/column |
 | Uniform VMSS | `{ "desiredInstanceCount": 2 }` | Display configured model capacity, not observed live instances |
-| AKS pool | `{ "clusterId": "/subscriptions/sub-a/resourcegroups/rg-aks/providers/microsoft.containerservice/managedclusters/aks-app", "clusterName": "aks-app", "nodeResourceGroup": "rg-aks-nodes", "desiredInstanceCount": 2 }` | Cluster / pool display, identity card and configured count |
+| AKS pool | `{ "clusterId": "/subscriptions/sub-a/resourcegroups/rg-aks/providers/microsoft.containerservice/managedclusters/aks-app", "clusterName": "aks-app", "nodeResourceGroup": "rg-aks-nodes", "desiredInstanceCount": 2 }` | Cluster / pool display, cluster context and configured count |
 
 For AKS, common `name` is the pool name and common `resourceGroup` is the
 cluster group. Do not duplicate `poolName`, ID, size or zones inside
 `typeDetails`. Omit `typeDetails` when no resource-specific fields are used;
 do not add empty objects, pool mode/type, ownership method, provenance objects
 or backing inventories speculatively. Ownership evidence and backing VMSS IDs
-stay backend working data. The two optional backing-CRG fields below are
-included for AKS details and the warning, not as a general backing inventory.
+stay backend working data. The optional backing VMSS name and backing-CRG fields below are
+included for the AKS warning, not as a general backing inventory.
 
 Common-field semantics:
 
@@ -409,8 +410,8 @@ Common-field semantics:
   A multi-zone resource normally references multiple reservations in one CRG,
   not a list of configured CRGs.
 - VM/Uniform VMSS use their model CRG. AKS uses the pool-configured CRG only,
-  with no backing-model fallback. The observed backing CRG is shown separately
-  in AKS details and used for the lightweight mismatch warning below.
+  with no backing-model fallback. The observed backing CRG is used for the
+  lightweight mismatch warning below.
 - Retain common scalar `matchingCapacityReservationId` /
   `matchingCapacityReservationName` for existing VM CR display, links, details
   and export. They retain their lifecycle-resolved meaning for VMs and are
@@ -440,36 +441,47 @@ be inspected in ARG, add only these fields to AKS `typeDetails`:
 
 ```json
 {
+  "backingVmssName": "aks-system-12345678-vmss",
   "backingVmssCapacityReservationGroupId": "/subscriptions/sub-a/resourcegroups/rg-capacity/providers/microsoft.compute/capacityreservationgroups/crg-app",
   "backingVmssCapacityReservationGroupName": "crg-app"
 }
 ```
 
 The backing ID is null if the matched model has no configured CRG. Its name
-is null if unavailable. Omit both fields when no backing model can be resolved;
+is null if unavailable. Omit all three fields when no backing model can be resolved;
 missing backing evidence must not create a false mismatch warning.
-Display this reference in the existing AKS details section, including when it
-agrees with the pool. No new drawer, ownership fields or warning object is
-needed. Do not include these fields for VMs or standalone VMSS.
+Retain this reference in the response for the mismatch tooltip; do not add a
+resource-details section to the coverage decision editor. No new drawer,
+ownership fields or warning object is needed. Do not include these fields for
+VMs or standalone VMSS.
 
 Compare the common pool CRG ID with the observed backing ID case-insensitively,
 normalizing absent/empty references to null. If comparison evidence is present
-and the IDs differ, render a warning icon next to the pool CRG name or dash.
-The icon's tooltip states the observed difference and identifies the backing
-CRG by name and full ID, or states that no backing CRG was found:
+and the IDs differ, render the warning emoji (U+26A0 U+FE0F) next to the pool
+CRG name or dash, without a circular icon border. Use this multiline tooltip,
+substituting full CRG IDs or `None`, and the matched VMSS name:
+
+```text
+Capacity Reservation Group configurations differ between AKS node pool and VMSS.
+Node pool CRG: <pool CRG ID or None>
+VMSS CRG: <VMSS CRG ID or None> (<VMSS name>)
+```
+
+Do not mention ARG or other inventory implementation details in the message.
+The VMSS name comes from the existing inventory, without additional ARM calls.
 
 | Observed pool / backing | Column and warning |
 | --- | --- |
 | A / A, including case-only differences | A; no warning |
 | Neither configured | Dash; no warning |
-| Pool absent / backing B | Dash + warning: "The backing VMSS has CRG B configured, but the AKS pool has no CRG configured." |
-| Pool A / backing B | A + warning: "The backing VMSS CRG B differs from the AKS pool CRG A." |
-| Pool A / backing absent | A + warning: "The AKS pool has CRG A configured, but the backing VMSS has no CRG configured." |
+| Pool absent / backing B | Dash + warning; tooltip shows Node pool CRG: None, VMSS CRG: B |
+| Pool A / backing B | A + warning; tooltip shows Node pool CRG: A, VMSS CRG: B |
+| Pool A / backing absent | A + warning; tooltip shows Node pool CRG: A, VMSS CRG: None |
 | Backing evidence unavailable | Pool reference or dash; no mismatch inferred |
 
 Use an accessible warning label and make the tooltip available on keyboard
-focus as well as hover. Explain that references differ in the ARG observations,
-not that the configuration is proven unsupported or that allocation failed.
+focus as well as hover. State that configurations differ, not that the
+configuration is proven unsupported or that allocation failed.
 Supported updates temporarily exposed different references in the lab; do not
 claim persistent drift or diagnose operation state. The warning does not change
 coverage decisions, configured-CRG filters, prerequisite or allocation status.
@@ -483,7 +495,7 @@ coverage decisions, configured-CRG filters, prerequisite or allocation status.
 | Singular CRG ID/name stay unchanged | Configured association is singular; discrepancies are exceptional |
 | `isVmssFlexible` moves into `typeDetails` | It applies to VM rows, not Uniform aggregates |
 | Minimal count/cluster details are added | Support desired-count display and AKS identity without duplicating common fields |
-| Optional backing-CRG ID/name added only to AKS details | Explain pool/model mismatches with one tooltip, without changing the configured reference |
+| Optional backing VMSS name and backing-CRG ID/name added only to AKS `typeDetails` | Explain pool/model mismatches with one tooltip, without changing the configured reference |
 | Evaluation fields allow explicit null | Prevent unevaluated aggregates appearing Passed or assigned |
 | Schema version increments; producers/consumers migrate together | Zone/reservation shapes change, while VM behavior must remain equivalent |
 
@@ -531,9 +543,10 @@ using caller-scoped ARG, including exact cluster/profile membership and
 rejection of resolved backing-VMSS aliases. Keep pagination, subscription
 batching, scope boundaries and explicit error handling.
 
-Deliver canonical rows, icons, identity cards, configured CRG references, applicable
-filters, the local type filter, shared coverage editing/audit, and planning
-dashboard counts, and the AKS backing-CRG details/mismatch tooltip.
+Deliver canonical rows, icons, the existing decision-focused coverage editor,
+configured CRG references, applicable filters, the local type filter, shared
+coverage editing/audit, planning dashboard counts, and the AKS backing-CRG
+mismatch tooltip.
 All existing VM features, including CR names/links, remain available.
 Each VMSS/pool counts once, including at zero scale.
 Do not add ARM pool List/Get, instance lists, reservation instance views or
@@ -565,8 +578,8 @@ Retain one table rather than separate per-type pages.
 
 | Column / behavior | Common treatment |
 | --- | --- |
-| Resource | Type-specific icon and name; AKS uses cluster / pool; backing details are deferred unless actually needed |
-| Resource group | VM/VMSS group; AKS cluster group, with node resource group labeled in details |
+| Resource | Plain name with a type-specific icon; AKS uses cluster / pool. No name-column expander or inline type text |
+| Resource group | VM/VMSS group; AKS cluster group, not the managed node resource group |
 | Deployment | Regional or all configured zones; preserve logical/physical switching for every zone |
 | Size | Model/pool size; show a mixed value if evidence genuinely differs |
 | ODCR coverage | Existing decision/priority editor, bulk action, note and audit tooltip |
@@ -578,8 +591,13 @@ Retain one table rather than separate per-type pages.
 | Power state | VM state unchanged; new types null/not implemented in iteration one |
 
 Use the existing shared icon helper with additional Uniform VMSS and AKS
-agent-pool icons. Icons must have an accessible type label and must not be the
-only way to identify type. Search and CSV export include type and cluster/pool.
+agent-pool icons. The icon is the only resource-type indicator in the Name
+column, with an accessible type label and tooltip. Do not add a name-column
+disclosure or a separate inline type label. The coverage decision editor keeps
+the icon/name and existing header context, decision, priority, note and audit.
+Do not show a resource-type field, ARM resource ID or additional resource details
+in the editor; its icon provides the accessible resource-type indication.
+Search and CSV export include type and cluster/pool.
 Backing-name search/export is deferred with backing details. Rename VM-only labels to
 resource-neutral wording where the population is now mixed.
 
@@ -588,10 +606,43 @@ VMSS/pool as an ordinary "No" VM. Retain its existing meaning for VM rows and
 use Not applicable for aggregate rows. An active Flexible filter applies to
 VMs only; neither Yes nor No selects aggregate rows.
 
+### Deployment-zone display
+
+The Deployment column uses `Log Zone` for logical zones and `Phy Zone` for
+physical zones, following the shared Log/Phy switch. This applies to every
+Coverage resource type, including resources configured for multiple zones.
+
+- Use the prefix only once per resource: **Log Zone 1, 2, 3**, not
+  **Log Zone 1, Log Zone 2, Log Zone 3**. Physical mode uses the equivalent
+  **Phy Zone 1, 2, 3** format.
+- Order the displayed zone numbers numerically ascending, not lexicographically:
+  `1, 2, 10`, never `1, 10, 2`. Single-zone labels remain **Log Zone 2** or
+  **Phy Zone 2**.
+- A known regional resource displays **Regional** in either mode.
+- A zonal resource with unavailable physical mappings displays **Unresolved**
+  in physical mode. Do not substitute logical numbers, infer a zone, or treat
+  missing mapping evidence as regional placement.
+- Display ordering is a presentation-only operation over a copy of the active
+  zone values. Do not mutate or independently reorder the API's paired
+  `logicalZones` and `physicalZones` arrays; their positional correspondence
+  remains unchanged.
+- Deployment filter options remain individual zones, matching any configured
+  zone. Search accepts both the compact label and individual zone labels such
+  as `Log Zone 2`. The CSV Deployment field uses the same compact label as the
+  table, in the current Log/Phy mode.
+
+For example, paired API arrays `logicalZones: ["1", "2", "3"]` and
+`physicalZones: ["3", "1", "2"]` display as **Log Zone 1, 2, 3** or
+**Phy Zone 1, 2, 3** without changing those arrays.
+
+These multi-zone presentation rules extend Coverage only. Usage and Allocation
+Events retain their existing single-zone helpers and behavior.
+
 ### Local resource-type filter
 
 - Multi-select: **Virtual machines**, **Uniform VM scale sets**, **AKS node
   pools**. Default: all three.
+- Place Resource type immediately after Deployment in the local filter bar.
 - Frontend-only over the loaded, canonicalized population; no additional ARG
   query on selection changes.
 - OR within the type selector; AND with existing global, local, search, and
@@ -784,24 +835,27 @@ No new allocation-derived association status is implemented for aggregates.
 ## Existing implementation touchpoints
 
 - [Coverage inventory and enrichment](../../services/odcr_coverage.py):
-  VM-only query, first-zone projection, per-VM prerequisite checks, and
+  VM query, schema-4 projection, per-VM prerequisite checks, and
   single-reservation/per-VM lifecycle reconciliation.
+- [Aggregate inventory](../../services/odcr_resource_inventory.py): ARG queries,
+  shared canonical ownership, internal backing evidence and aggregate zone mapping.
 - [Coverage endpoints](../../functions/odcr_coverage_bp.py): user-scoped
-  inventory pipeline, App Scope, Business Context, and decision visibility.
-- [Decision validation](../../services/odcr_coverage_decisions.py): VM-only
-  ARM-ID regex and ARG visibility query.
+  inventory pipeline, App Scope, Business Context, and decision HTTP handling.
+- [Decision validation](../../services/odcr_coverage_decisions.py): the three
+  canonical ARM-ID shapes and caller visibility using shared ownership reconciliation.
 - [Decision storage](../../storage/odcr_coverage_store.py): normalized full-ID
   keys and shared audit persistence.
 - [Coverage table/filter state](../../web/js/features/vm-coverage.js),
   [report model](../../web/js/features/coverage-report-model.js), and
   [table markup](../../web/index.html): mixed-resource naming, type filter,
-  multi-zone rendering, aggregate states, and resource-weighted report counts.
-- [Shared resource helpers](../../web/js/shared/resources.js): icons and
-  currently scalar zone rendering. Changes must preserve Allocation Events.
+  Coverage-specific array-zone helpers, multi-zone rendering, aggregate states,
+  and resource-weighted report counts.
+- [Shared resource helpers](../../web/js/shared/resources.js): resource icons,
+  generic formatting and unchanged scalar-zone helpers for other consumers.
 - [Frontend preferences](frontend-preferences.md): local filters remain
   transient unless separately approved.
-- Demo fixtures and existing coverage/decision/report tests must gain focused
-  mixed-resource cases during implementation.
+- Demo fixtures and coverage/decision/report tests cover focused mixed-resource
+  cases alongside existing VM regressions.
 
 Create a few sanitized, repository-owned cases in the existing fixture/test
 structure. Tests must not depend on session-local evidence paths or a live

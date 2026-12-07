@@ -7,9 +7,14 @@ of this document are follow-up refinements, not prerequisites for the current
 report.
 
 The [Uniform VMSS and AKS node pool extension](odcr-coverage-resource-types.md)
-defines the finalized iteration-one target and records tenant discovery.
-It is not implemented; the current contract below remains the baseline for
-preserving existing VM features.
+defines the implemented schema-4 contract and records tenant discovery.
+It extends the VM behavior below with canonical Uniform VMSS/AKS pool rows,
+array zones, a local type filter and explicit not-evaluated populations.
+Evaluation percentages use only evaluated resources; planning totals include
+every canonical resource once, including zero-scale resources.
+The [Deployment-zone display rules](odcr-coverage-resource-types.md#deployment-zone-display)
+define logical/physical naming, compact multi-zone labels, numeric ordering,
+and regional/unresolved handling.
 
 This document records the current ODCR Coverage report and VM table behavior,
 then specifies the report rework. It intentionally does not redesign the
@@ -608,6 +613,8 @@ reporting architecture. The previous CSS conic-gradient generator is discarded.
   and genuinely neutral states use gray.
 - Segment colors are stable for a status during the current page session.
 - Segment and legend selection use the same persistent selected treatment.
+  Pie selected states follow the report model, including Not evaluated slices
+  in grouped and ungrouped charts; clearing report filters removes the highlight.
 - Clicking a chart legend item applies or clears the same report filter as
   clicking its segment; report chart legends do not toggle data visibility.
 - Charts provide a keyboard-accessible legend or equivalent list because canvas

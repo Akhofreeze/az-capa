@@ -65,7 +65,10 @@ class DemoContractTests(unittest.TestCase):
                     )
 
     def test_synthetic_coverage_agrees_with_reservation_inventory_and_lifecycle(self):
-        rows = self.fixture["coverage"]["value"]
+        rows = [
+            row for row in self.fixture["coverage"]["value"]
+            if row["resourceType"] == "microsoft.compute/virtualmachines"
+        ]
         reservations = {}
         for reservation in self.fixture["usage"]["capacityReservations"]:
             associated = [
@@ -87,8 +90,8 @@ class DemoContractTests(unittest.TestCase):
             }
             for row in associated:
                 self.assertEqual(reservation["vmSize"], row["vmSize"])
-                self.assertEqual(reservation["logicalZone"], row["logicalZone"])
-                self.assertEqual(reservation["physicalZone"], row["physicalZone"])
+                self.assertEqual([reservation["logicalZone"]] if reservation["logicalZone"] else [], row["logicalZones"])
+                self.assertEqual([reservation["physicalZone"]] if reservation["physicalZone"] else [], row["physicalZones"])
         source = [
             {
                 **row,

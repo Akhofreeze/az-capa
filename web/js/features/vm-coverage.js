@@ -1,3 +1,35 @@
+const COVERAGE_RESOURCE_TYPES = Object.freeze([
+  { value: "microsoft.compute/virtualmachines", label: "Virtual machines" },
+  { value: "microsoft.compute/virtualmachinescalesets", label: "Uniform VM scale sets" },
+  { value: "microsoft.containerservice/managedclusters/agentpools", label: "AKS node pools" },
+]);
+
+function coverageResourceTypeLabel(row) {
+  return COVERAGE_RESOURCE_TYPES.find((type) => type.value === row.resourceType)?.label || row.resourceType;
+}
+
+function coverageResourceName(row) {
+  return row.typeDetails?.clusterName ? `${row.typeDetails.clusterName} / ${row.name}` : row.name;
+}
+
+function coverageDeploymentValues(row, mode) {
+  if (!row.logicalZones.length) return ["Regional"];
+  const zones = mode === "physical" ? row.physicalZones : row.logicalZones;
+  return zones ? zones.map((zone) => `Zone ${zone}`)
+    .sort((left, right) => left.localeCompare(right, undefined, { numeric: true })) : ["Unresolved"];
+}
+
+function coverageCrgWarning(row) {
+  const details = row.typeDetails;
+  if (!details || !Object.hasOwn(details, "backingVmssCapacityReservationGroupId")) return "";
+  const pool = String(row.capacityReservationGroupId || "").trim().toLowerCase();
+  const backing = String(details.backingVmssCapacityReservationGroupId || "").trim().toLowerCase();
+  if (pool === backing) return "";
+  const poolLabel = pool ? row.capacityReservationGroupId.trim() : "None";
+  const backingLabel = backing ? details.backingVmssCapacityReservationGroupId.trim() : "None";
+  return `Capacity Reservation Group configurations differ between AKS node pool and VMSS.\nNode pool CRG: ${poolLabel}\nVMSS CRG: ${backingLabel} (${details.backingVmssName || "VMSS name unavailable"})`;
+}
+
 function createVmCoverageFeature() {
   return {
     vms: [],
@@ -31,6 +63,7 @@ function createVmCoverageFeature() {
     coverageCategoryCounts: {},
     coverageReportFocusRows: [],
     coverageDecisionTooltip: null,
+    coverageCrgTooltip: null,
     vmPage: 1,
     vmPageSize: 20,
     vmPageCount: 1,
@@ -39,6 +72,8 @@ function createVmCoverageFeature() {
       { key: "resourceGroup", label: "Resource group", searchable: true, showSelectAll: true, options: [], selected: [] },
       { key: "location", label: "Location", searchable: true, showSelectAll: true, options: [], selected: [] },
       { key: "deploymentType", label: "Deployment", clientOnly: true, searchable: false, showSelectAll: true, options: [], selected: [] },
+      { key: "resourceType", label: "Resource type", clientOnly: true, searchable: false, showSelectAll: true,
+        options: COVERAGE_RESOURCE_TYPES, selected: COVERAGE_RESOURCE_TYPES.map((type) => type.value) },
       { key: "vmSize", label: "VM size", searchable: true, showSelectAll: true, options: [], selected: [] },
       { key: "vmssFlexible", label: "VMSS Flexible", searchable: false, showSelectAll: true, options: [], selected: [] },
       { key: "reservationStatus", label: "Reservation status", searchable: false, showSelectAll: true, options: [], selected: [] },
@@ -81,7 +116,7 @@ function createVmCoverageFeature() {
         this.vmLoadedAt = Date.now();
       } catch (err) {
         if (err && err.name === "AbortError") return;
-        this.notify(`Failed to load VMs: ${err.message || err}`);
+        this.notify(`Failed to load resources: ${err.message || err}`);
       } finally {
         if (this._vmRequests.isCurrent(request.id)) this.vmsLoading = false;
         this._vmRequests.finish(request.id);
@@ -92,10 +127,8 @@ function createVmCoverageFeature() {
       seedResourceTableFilterOptions(this.vmFilters, this.vmMetadata, rows, resetLocalSubscription);
       this.seedDeploymentFilterOptions(rows);
       setTableFilterOptions(this.vmFilters, "vmSize", distinctTableOptions(rows, "vmSize"));
-      setTableFilterOptions(this.vmFilters, "vmssFlexible", [...new Set(rows.map((row) => row.isVmssFlexible))]
-        .filter((value) => typeof value === "boolean")
-        .map((value) => ({ value, label: value ? "Yes" : "No" }))
-        .sort((left, right) => Number(left.value) - Number(right.value)));
+      setTableFilterOptions(this.vmFilters, "vmssFlexible", [false, true]
+        .map((value) => ({ value, label: value ? "Yes" : "No" })));
       const reservationStatusOrder = [
         "Allocated, within capacity",
         "Associated, capacity available",
@@ -132,14 +165,14 @@ function createVmCoverageFeature() {
 
     seedDeploymentFilterOptions(rows) {
       const filter = this.vmFilters.find((item) => item.key === "deploymentType");
-      filter.options = [...new Set(rows.map((vm) => this.deploymentFilterValue(vm)).filter(Boolean))]
+      filter.options = [...new Set(rows.flatMap((vm) => coverageDeploymentValues(vm, this.zoneDisplayMode)))]
         .map((value) => ({
           value,
           label: value === "Regional" ? value : `${this.zoneDisplayPrefix} ${value}`,
         })).sort((left, right) => {
         if (left.value === "Regional") return -1;
         if (right.value === "Regional") return 1;
-        return Number(left.value.replace("Zone ", "")) - Number(right.value.replace("Zone ", ""));
+        return left.value.localeCompare(right.value, undefined, { numeric: true });
       });
       filter.selected = filter.options.map((option) => option.value);
     },
@@ -149,11 +182,13 @@ function createVmCoverageFeature() {
     },
 
     deploymentFilterValue(vm) {
-      return resourceDeploymentFilterValue(vm, this.zoneDisplayMode);
+      return coverageDeploymentValues(vm, this.zoneDisplayMode).join(", ");
     },
 
     deploymentDisplay(vm) {
-      return resourceDeploymentDisplay(vm, this.zoneDisplayMode);
+      const values = coverageDeploymentValues(vm, this.zoneDisplayMode);
+      if (!values[0].startsWith("Zone ")) return values[0];
+      return `${this.zoneDisplayPrefix} Zone ${values.map((value) => value.slice(5)).join(", ")}`;
     },
 
     toggleZoneDisplay() {
@@ -188,6 +223,7 @@ function createVmCoverageFeature() {
 
     rebuildVmView(resetPage = true) {
       const filterFields = {
+        resourceType: "resourceType",
         subscriptionId: "subscriptionId",
         resourceGroup: "resourceGroup",
         location: "location",
@@ -206,16 +242,25 @@ function createVmCoverageFeature() {
         if (filter.businessContextKey) {
           return matchesBusinessContextFilter(filter, vm);
         }
+        if (filter.key === "deploymentType") {
+          return coverageDeploymentValues(vm, this.zoneDisplayMode).some((value) => filter.selected.includes(value));
+        }
+        if (filter.key === "vmssFlexible") {
+          return filter.selected.includes(vm.typeDetails?.isVmssFlexible);
+        }
         const value = filter.key === "deploymentType"
           ? this.deploymentFilterValue(vm)
           : vm[filterFields[filter.key]];
         return filter.selected.includes(value);
       });
       this.vmReportBaseRows = searchTableRows(baseRows, this.vmFilter, (vm) => [
-          vm.name, vm.subscriptionName, vm.subscriptionId,
+          coverageResourceName(vm), coverageResourceTypeLabel(vm), vm.resourceType, vm.subscriptionName, vm.subscriptionId,
           ...this.vmBusinessContextFields.map((field) => this.vmBusinessContextValue(vm, field.key)),
           vm.resourceGroup, vm.location, vm.locationDisplayName,
           this.deploymentDisplay(vm), vm.vmSize, vm.capacityReservationGroupName,
+          ...coverageDeploymentValues(vm, this.zoneDisplayMode).map((value) =>
+            value.startsWith("Zone ") ? `${this.zoneDisplayPrefix} ${value}` : value
+          ),
           vm.matchingCapacityReservationName, vm.reservationStatus, vm.powerState,
           this.odcrCoverageText(vm), vm.odcrCoverage && vm.odcrCoverage.note,
         ]);
@@ -226,7 +271,10 @@ function createVmCoverageFeature() {
 
       sortTableRows(tableRows, this.vmSort, (row, key) =>
         key === "odcrCoverage" ? this.odcrCoverageSortValue(row)
+          : key === "name" ? coverageResourceName(row)
           : key === "deploymentType" ? this.deploymentFilterValue(row)
+            : key === "isVmssFlexible" ? row.typeDetails?.isVmssFlexible
+            : key === "desiredInstanceCount" ? row.typeDetails?.desiredInstanceCount
             : key.startsWith("businessContext:")
               ? this.vmBusinessContextValue(row, key.slice("businessContext:".length))
             : row[key]
@@ -478,12 +526,15 @@ function createVmCoverageFeature() {
 
     vmLoadedSummaryText() {
       if (this.vmLoadDurationMs === null || this.vmLoadedAt === null) return "";
-      return `${this.vms.length} VMs ${this.vmLoadDurationText().toLowerCase()}, ${this.vmLoadedAgoText()}`;
+      return `${this.vms.length} resources ${this.vmLoadDurationText().toLowerCase()}, ${this.vmLoadedAgoText()}`;
     },
 
     exportVmsCsv() {
       const columns = [
-        ["Name", (vm) => vm.name],
+        ["Name", (vm) => coverageResourceName(vm)],
+        ["Resource type", (vm) => vm.resourceType],
+        ["Resource ID", (vm) => vm.id],
+        ["Cluster", (vm) => vm.typeDetails?.clusterName],
         ["Subscription", (vm) => vm.subscriptionName || vm.subscriptionId],
         ...this.vmBusinessContextFields.map((field) => [
           field.name,
@@ -495,17 +546,18 @@ function createVmCoverageFeature() {
         ["Deployment", (vm) => this.deploymentDisplay(vm)],
         ["VM size", (vm) => vm.vmSize],
         ["ODCR coverage", (vm) => this.odcrCoverageText(vm)],
-        ["Reservation status", (vm) => vm.reservationStatus],
-        ["Prerequisite status", (vm) => vm.odcrSupportabilityStatus],
+        ["Reservation status", (vm) => vm.reservationStatus ?? "Not implemented"],
+        ["Prerequisite status", (vm) => vm.odcrSupportabilityStatus ?? "Not implemented"],
         ["Capacity reservation group", (vm) => vm.capacityReservationGroupName],
         ["Capacity reservation", (vm) => vm.matchingCapacityReservationName],
         ["Allocation", (vm) => vm.reservationAllocatedCount],
         ["Associated VMs", (vm) => vm.reservationAssociatedCount],
-        ["VMSS Flexible", (vm) => vm.isVmssFlexible === true ? "Yes" : vm.isVmssFlexible === false ? "No" : ""],
+        ["VMSS Flexible", (vm) => this.vmFlexibleText(vm)],
+        ["Desired instances", (vm) => vm.typeDetails?.desiredInstanceCount],
         ["Power state", (vm) => vm.powerState],
       ];
       downloadCsv(
-        `azure-capacity-vms-${new Date().toISOString().slice(0, 10)}.csv`,
+        `azure-capacity-resources-${new Date().toISOString().slice(0, 10)}.csv`,
         columns,
         this.filteredVms,
       );
@@ -644,6 +696,7 @@ function createVmCoverageFeature() {
     },
 
     vmPowerClass(power) {
+      if (power === null) return "muted";
       const p = (power || "").toLowerCase();
       if (p.includes("running")) return "ok";
       if (p.includes("dealloc") || p.includes("stopp")) return "muted";
@@ -651,6 +704,7 @@ function createVmCoverageFeature() {
     },
 
     reservationStatusClass(status) {
+      if (status === null) return "muted";
       if (status === "Allocated, within capacity") return "ok";
       if (["Associated, capacity available", "Allocated, overallocated"].includes(status)) return "warn";
       return "err";
@@ -673,21 +727,49 @@ function createVmCoverageFeature() {
       return Boolean(coverage && coverage.updatedAt);
     },
 
-    showCoverageDecisionTooltip(vm, element) {
+    coverageTooltipPosition(element, height = 150) {
       const rect = element.getBoundingClientRect();
       const width = Math.min(390, window.innerWidth - 24);
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
-      const showAbove = rect.bottom + 150 > window.innerHeight;
-      this.coverageDecisionTooltip = {
-        vm,
+      const showAbove = rect.bottom + height + 8 > window.innerHeight - 12;
+      return {
         left,
-        top: showAbove ? rect.top - 8 : rect.bottom + 8,
+        top: showAbove ? Math.max(height + 12, rect.top - 8) : rect.bottom + 8,
         showAbove,
       };
     },
 
+    showCoverageDecisionTooltip(vm, element) {
+      this.coverageDecisionTooltip = { vm, ...this.coverageTooltipPosition(element) };
+    },
+
     hideCoverageDecisionTooltip() {
       this.coverageDecisionTooltip = null;
+    },
+
+    showCoverageCrgTooltip(vm, element) {
+      const text = coverageCrgWarning(vm);
+      this.coverageCrgTooltip = text
+        ? { resourceId: vm.id, anchor: element, text, ...this.coverageTooltipPosition(element) }
+        : null;
+      if (!text) return;
+      this.$nextTick(() => this.positionCoverageCrgTooltip());
+    },
+
+    positionCoverageCrgTooltip() {
+      const tooltip = this.coverageCrgTooltip;
+      const element = this.$refs.coverageCrgTooltip;
+      if (!tooltip || !element) return;
+      const rect = tooltip.anchor.getBoundingClientRect();
+      if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+        this.hideCoverageCrgTooltip();
+        return;
+      }
+      Object.assign(tooltip, this.coverageTooltipPosition(tooltip.anchor, element.getBoundingClientRect().height));
+    },
+
+    hideCoverageCrgTooltip() {
+      this.coverageCrgTooltip = null;
     },
 
     hasOdcrDetails(vm) {
@@ -795,8 +877,29 @@ function createVmCoverageFeature() {
     },
 
     reservationAllocationText(vm) {
+      if (vm.reservationStatus === null) return "Not implemented";
       if (!vm.matchingCapacityReservationName) return "—";
       return `${vm.reservationAllocatedCount ?? 0} / ${vm.reservationCapacity ?? 0}`;
+    },
+
+    coverageResourceName,
+    coverageResourceTypeLabel,
+    coverageCrgWarning,
+
+    coverageEvaluationSummary(domain) {
+      const total = this.coverageReportView?.[domain]?.total;
+      return total
+        ? `${total.evaluatedReferenceCount} evaluated / ${total.referenceCount} resources; ${total.notEvaluatedReferenceCount} not evaluated. Rates use evaluated resources; chart slices show all resources.`
+        : "";
+    },
+
+    vmFlexibleText(vm) {
+      const value = vm.typeDetails?.isVmssFlexible;
+      return value === true ? "Yes" : value === false ? "No" : "Not applicable";
+    },
+
+    resourcePortalUrl(id) {
+      return `https://portal.azure.com/#resource${id}`;
     },
 
     vmLoadDurationText() {

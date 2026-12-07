@@ -16,7 +16,7 @@ function createVmCoverageChartsFeature() {
 
     coverageReservationStatusColor(status) {
       if (status === "Allocated, within capacity") return goodColor;
-      if (status === "Not associated") return neutralColor;
+      if (status === "Not associated" || status === "not_evaluated") return neutralColor;
       if (status.includes("available") || status.includes("fully used")) return warningColor;
       return badColor;
     },
@@ -51,7 +51,7 @@ function createVmCoverageChartsFeature() {
         tooltip: {
           trigger: "item",
           confine: true,
-          formatter: (item) => `${escapeHtml(item.name)}: <strong>${item.value}</strong> (${item.percent}%)`,
+          formatter: (item) => `${escapeHtml(item.name)}: <strong>${item.value}</strong> (${item.percent}% of shown resources)`,
         },
         legend: { show: false },
         graphic: centerText ? [{
@@ -60,6 +60,7 @@ function createVmCoverageChartsFeature() {
         }] : [],
         series: [{
           type: "pie",
+          selectedMode: "multiple",
           radius: ["48%", "72%"],
           center: ["50%", "50%"],
           label: showPercentLabels ? {
@@ -130,12 +131,14 @@ function createVmCoverageChartsFeature() {
       const associationTotal = view.coverage.total;
       const associationItems = associationTotal ? [
         { name: "ODCR assigned", value: associationTotal.assignedReferenceCount, facet: "association", key: "assigned", selected: this.coverageFacetSelected("association", "assigned"), color: goodColor },
-        { name: "Not associated", value: associationTotal.referenceCount - associationTotal.assignedReferenceCount, facet: "association", key: "not_associated", selected: this.coverageFacetSelected("association", "not_associated"), color: neutralColor },
+        { name: "Not associated", value: associationTotal.evaluatedReferenceCount - associationTotal.assignedReferenceCount, facet: "association", key: "not_associated", selected: this.coverageFacetSelected("association", "not_associated"), color: neutralColor },
+        { name: "Not evaluated", value: associationTotal.notEvaluatedReferenceCount, facet: "association", key: "not_evaluated", selected: this.coverageFacetSelected("association", "not_evaluated"), color: neutralColor },
       ] : [];
       const unassociationTotal = view.unassociation.total;
       const unassociationItems = unassociationTotal ? [
         { name: "Not associated", value: unassociationTotal.unassociatedReferenceCount, facet: "association", key: "not_associated", selected: this.coverageFacetSelected("association", "not_associated"), color: neutralColor },
-        { name: "ODCR assigned", value: unassociationTotal.referenceCount - unassociationTotal.unassociatedReferenceCount, facet: "association", key: "assigned", selected: this.coverageFacetSelected("association", "assigned"), color: goodColor },
+        { name: "ODCR assigned", value: unassociationTotal.evaluatedReferenceCount - unassociationTotal.unassociatedReferenceCount, facet: "association", key: "assigned", selected: this.coverageFacetSelected("association", "assigned"), color: goodColor },
+        { name: "Not evaluated", value: unassociationTotal.notEvaluatedReferenceCount, facet: "association", key: "not_evaluated", selected: this.coverageFacetSelected("association", "not_evaluated"), color: neutralColor },
       ] : [];
       if (this.coverageReportGroupBy !== "none") {
         this.coverageChartAdapter("coverageGrouped").render(
@@ -152,6 +155,9 @@ function createVmCoverageChartsFeature() {
         );
         const prerequisiteTotal = view.prerequisites.total;
         const prerequisiteGroupedItems = [
+          { name: "Not evaluated", value: prerequisiteTotal.notEvaluatedReferenceCount,
+            facet: "prerequisiteStatus", key: "not_evaluated",
+            selected: this.coverageFacetSelected("prerequisiteStatus", "not_evaluated"), color: neutralColor },
           {
             name: "Supported",
             value: prerequisiteTotal.statuses.Supported.referenceCount,
@@ -193,6 +199,9 @@ function createVmCoverageChartsFeature() {
       );
       const prerequisiteTotal = view.prerequisites.total;
       const prerequisiteItems = [
+        { name: "Not evaluated", value: prerequisiteTotal.notEvaluatedReferenceCount,
+          facet: "prerequisiteStatus", key: "not_evaluated",
+          selected: this.coverageFacetSelected("prerequisiteStatus", "not_evaluated"), color: neutralColor },
         {
           name: "Supported",
           value: prerequisiteTotal.statuses.Supported.referenceCount,

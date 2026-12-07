@@ -28,10 +28,12 @@ function coverageReportBlockPopulation(rows, block, unmarkedOwner = "required") 
 }
 
 function coverageReportAssociation(row) {
-  return row && row.reservationStatus !== "Not associated" ? "assigned" : "not_associated";
+  if (!row || row.reservationStatus == null) return "not_evaluated";
+  return row.reservationStatus !== "Not associated" ? "assigned" : "not_associated";
 }
 
 function coverageReportRequirementStatus(row, requirementKey, metadata) {
+  if (row && row.odcrRequirements === null) return null;
   const explicit = (row && row.odcrRequirements || [])
     .find((result) => result.key === requirementKey);
   return explicit && explicit.status
@@ -85,6 +87,7 @@ function buildCoverageMarkingRows(groups) {
 
 function buildCoverageAssociationRows(groups) {
   return groups.map((group) => {
+    const evaluated = coverageReportCount(group.rows, (row) => row.reservationStatus != null);
     const assigned = coverageReportCount(group.rows, (row) =>
       coverageReportAssociation(row) === "assigned"
     );
@@ -93,8 +96,10 @@ function buildCoverageAssociationRows(groups) {
       label: group.label,
       missing: group.missing,
       referenceCount: group.rows.length,
+      evaluatedReferenceCount: evaluated,
+      notEvaluatedReferenceCount: group.rows.length - evaluated,
       assignedReferenceCount: assigned,
-      assignedPercent: coverageReportPercentage(assigned, group.rows.length),
+      assignedPercent: coverageReportPercentage(assigned, evaluated),
       reviewReferenceCount: null,
     };
   });
@@ -102,6 +107,7 @@ function buildCoverageAssociationRows(groups) {
 
 function buildCoverageUnassociationRows(groups) {
   return groups.map((group) => {
+    const evaluated = coverageReportCount(group.rows, (row) => row.reservationStatus != null);
     const unassociated = coverageReportCount(group.rows, (row) =>
       coverageReportAssociation(row) === "not_associated"
     );
@@ -110,21 +116,23 @@ function buildCoverageUnassociationRows(groups) {
       label: group.label,
       missing: group.missing,
       referenceCount: group.rows.length,
+      evaluatedReferenceCount: evaluated,
+      notEvaluatedReferenceCount: group.rows.length - evaluated,
       unassociatedReferenceCount: unassociated,
-      unassociatedPercent: coverageReportPercentage(unassociated, group.rows.length),
+      unassociatedPercent: coverageReportPercentage(unassociated, evaluated),
     };
   });
 }
 
 function buildCoverageDetails(rows) {
-  const statuses = new Set(rows.map((row) => row.reservationStatus || "Unknown"));
+  const statuses = new Set(rows.map((row) => row.reservationStatus ?? "not_evaluated"));
   return [...statuses].map((status) => {
     const count = coverageReportCount(rows, (row) =>
-      (row.reservationStatus || "Unknown") === status
+      (row.reservationStatus ?? "not_evaluated") === status
     );
     return {
       key: status,
-      label: status,
+      label: status === "not_evaluated" ? "Not evaluated" : status,
       referenceCount: count,
       percent: coverageReportPercentage(count, rows.length),
     };
@@ -135,6 +143,7 @@ function buildCoverageDetails(rows) {
 
 function buildCoveragePrerequisiteRows(groups) {
   return groups.map((group) => {
+    const evaluated = coverageReportCount(group.rows, (row) => row.odcrSupportabilityStatus != null);
     const statuses = {};
     for (const status of COVERAGE_PREREQUISITE_STATUSES) {
       const count = coverageReportCount(group.rows, (row) =>
@@ -142,7 +151,7 @@ function buildCoveragePrerequisiteRows(groups) {
       );
       statuses[status] = {
         referenceCount: count,
-        percent: coverageReportPercentage(count, group.rows.length),
+        percent: coverageReportPercentage(count, evaluated),
       };
     }
     return {
@@ -150,9 +159,12 @@ function buildCoveragePrerequisiteRows(groups) {
       label: group.label,
       missing: group.missing,
       referenceCount: group.rows.length,
+      evaluatedReferenceCount: evaluated,
+      notEvaluatedReferenceCount: group.rows.length - evaluated,
       unsupportedOrUnknownCount:
         statuses.Unsupported.referenceCount + statuses.Unknown.referenceCount,
-      fullySupported: statuses.Unsupported.referenceCount === 0 && statuses.Unknown.referenceCount === 0,
+      fullySupported: evaluated === group.rows.length
+        && statuses.Unsupported.referenceCount === 0 && statuses.Unknown.referenceCount === 0,
       statuses,
     };
   }).sort((left, right) =>
@@ -265,8 +277,10 @@ function createCoverageReportFacetMatchers({ groupDescriptor, metadata }) {
       return value === "marked" ? marked : value === "unmarked" && !marked;
     },
     association: (row, value) => coverageReportAssociation(row) === value,
-    reservationStatus: (row, value) => row.reservationStatus === value,
-    prerequisiteStatus: (row, value) => row.odcrSupportabilityStatus === value,
+    reservationStatus: (row, value) => value === "not_evaluated"
+      ? row.reservationStatus == null : row.reservationStatus === value,
+    prerequisiteStatus: (row, value) => value === "not_evaluated"
+      ? row.odcrSupportabilityStatus == null : row.odcrSupportabilityStatus === value,
     prerequisiteIssue: (row, value) => ["Failed", "Unknown"].includes(
       coverageReportRequirementStatus(row, value, metadata)
     ),

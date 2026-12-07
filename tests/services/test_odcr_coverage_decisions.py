@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from services.odcr_coverage_decisions import build_visibility_query, parse_decision_change
+from services.odcr_coverage_decisions import build_visibility_query, parse_decision_change, visible_resource_ids
 
 
 VM_1 = "/subscriptions/SUB-A/resourceGroups/RG/providers/Microsoft.Compute/virtualMachines/VM-1"
@@ -55,6 +58,57 @@ class OdcrCoverageDecisionsDomainTests(unittest.TestCase):
         self.assertIn("microsoft.compute/virtualmachines", query)
         self.assertIn(VM_1.lower(), query)
         self.assertIn("project id = tolower(id)", query)
+
+    def test_three_canonical_shapes_preserve_normalized_vm_ids(self):
+        vmss = VM_1.replace("virtualMachines/VM-1", "virtualMachineScaleSets/ScaleSet")
+        pool = VM_1.replace("Microsoft.Compute/virtualMachines/VM-1",
+                            "Microsoft.ContainerService/managedClusters/Cluster/agentPools/System")
+        change = parse_decision_change({
+            "resourceIds": [VM_1, vmss, pool], "decision": "not_required",
+        })
+        self.assertEqual(tuple(value.lower() for value in (VM_1, vmss, pool)), change.resource_ids)
+        for invalid in (
+            vmss + "/virtualMachines/0", pool + "/instances/0",
+            pool.rsplit("/agentPools", 1)[0], VM_1 + "/extensions/ext",
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_decision_change({"resourceIds": [invalid], "decision": "not_required"})
+
+    def test_mixed_visibility_uses_caller_inventory_ownership_and_location_scope(self):
+        fixture = json.loads((Path(__file__).parents[1] / "fixtures" / "odcr-resource-inventory.json").read_text())
+        pool_id = fixture["pools"][0]["id"].lower() + "/agentpools/system"
+        standalone_id = fixture["vmss"][1]["id"]
+        allowed = {VM_1.lower(), pool_id, standalone_id}
+        rejected = {
+            fixture["vmss"][0]["id"],
+            pool_id.replace("/system", "/unseen"),
+            standalone_id.replace("/standalone", "/flexible-parent"),
+        }
+
+        def graph(query, token, **kwargs):
+            self.assertEqual("caller", token)
+            if "'microsoft.compute/virtualmachines'" in query:
+                self.assertIn(VM_1.lower(), query)
+                self.assertIn("project id = tolower(id)", query)
+                return [] if "location in~ ('eastus')" in query else [{"id": VM_1}]
+            self.assertEqual(("sub-a",), kwargs["subscription_ids"])
+            if "'microsoft.compute/virtualmachinescalesets'" in query:
+                return fixture["vmss"]
+            return fixture["pools"]
+
+        with patch("services.odcr_coverage_decisions.run_graph_query", side_effect=graph):
+            requested = tuple(sorted(allowed | rejected))
+            self.assertEqual(allowed, visible_resource_ids(requested, "caller"))
+            self.assertEqual(set(), visible_resource_ids(requested, "caller", locations=("eastus",)))
+
+    def test_vm_visibility_is_chunked_and_query_failures_propagate(self):
+        ids = tuple(VM_1.lower().replace("vm-1", f"vm-{index}") for index in range(201))
+        with patch("services.odcr_coverage_decisions.run_graph_query", return_value=[]) as graph:
+            self.assertEqual(set(), visible_resource_ids(ids, "caller"))
+        self.assertEqual(3, graph.call_count)
+        with patch("services.odcr_coverage_decisions.run_graph_query", side_effect=RuntimeError("ARG failed")):
+            with self.assertRaisesRegex(RuntimeError, "ARG failed"):
+                visible_resource_ids(ids, "caller")
 
 
 if __name__ == "__main__":

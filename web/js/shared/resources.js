@@ -1,6 +1,8 @@
 const GENERIC_RESOURCE_ICON = "icons/generic-resource.svg";
 const RESOURCE_TYPE_ICONS = Object.freeze({
   "microsoft.compute/virtualmachines": "icons/virtual-machine.svg",
+  "microsoft.compute/virtualmachinescalesets": "icons/virtual-machine-scale-set.svg",
+  "microsoft.containerservice/managedclusters/agentpools": "icons/aks-node-pool.svg",
 });
 
 function escapeHtml(value) {

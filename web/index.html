@@ -639,7 +639,7 @@
             </div>
             <div class="vm-filter-bar" @multi-select-change="onVmFilterChange($event.detail.key)">
               <input type="text" class="filter-input vm-filter-search" placeholder="Filter for any field"
-                aria-label="Filter loaded virtual machines" :value="vmFilter"
+                aria-label="Filter loaded resources" :value="vmFilter"
                 @input.debounce.200ms="onVmSearchInput($event.target.value)" />
               <template x-for="filter in vmFilters" :key="filter.key">
                 <div class="multi-select" :class="{ open }" x-data="multiSelectDropdown(filter)"
@@ -686,7 +686,7 @@
                 </div>
               </template>
               <button type="button" class="vm-filter-reset" @click="resetLocalVmFilters()"
-                :disabled="!hasActiveLocalVmFilters">Reset VM filters</button>
+                :disabled="!hasActiveLocalVmFilters">Reset resource filters</button>
             </div>
 
             <div class="coverage-report-controls">
@@ -740,6 +740,7 @@
                 </div>
                 <div class="coverage-required-grid">
               <section class="coverage-report-tile coverage-primary-tile">
+                <p class="muted coverage-evaluation-summary" x-text="coverageEvaluationSummary('coverage')"></p>
                 <div class="coverage-report-head">
                   <h2 x-text="coverageReportTitle('ODCR Association')" :title="coverageReportTitle('ODCR Association')"></h2>
                 </div>
@@ -747,6 +748,7 @@
                   <div class="coverage-compact-visual">
                     <div class="coverage-compact-chart"><div x-ref="coverageAssociationGroupedChart" class="coverage-chart" role="img" aria-label="ODCR association distribution"></div></div>
                     <div class="coverage-compact-legend" aria-label="ODCR association selections">
+                      <button type="button" :class="{ selected: coverageFacetSelected('association', 'not_evaluated') }" :aria-pressed="coverageFacetSelected('association', 'not_evaluated')" @click="setCoverageFacet('coverage', 'association', 'not_evaluated', $event)">Not evaluated</button>
                       <button type="button" :class="{ selected: coverageFacetSelected('association', 'assigned') }" :aria-pressed="coverageFacetSelected('association', 'assigned')" @click="setCoverageFacet('coverage', 'association', 'assigned', $event)"><span class="coverage-legend-bullet good" aria-hidden="true"></span><span>ODCR assigned</span></button>
                       <button type="button" :class="{ selected: coverageFacetSelected('association', 'not_associated') }" :aria-pressed="coverageFacetSelected('association', 'not_associated')" @click="setCoverageFacet('coverage', 'association', 'not_associated', $event)"><span class="coverage-legend-bullet neutral" aria-hidden="true"></span><span>Not associated</span></button>
                     </div>
@@ -767,7 +769,7 @@
                             :title="row.label"
                             @click="setCoverageFacet('coverage', 'dimension', row.key, $event)" x-text="row.label"></button></th>
                           <td></td>
-                          <td><strong x-text="coveragePercent(row.assignedPercent)"></strong> <span class="muted" x-text="row.assignedReferenceCount + ' / ' + row.referenceCount"></span></td>
+                          <td><strong x-text="coveragePercent(row.assignedPercent)"></strong> <span class="muted" x-text="row.assignedReferenceCount + ' / ' + row.evaluatedReferenceCount + ' evaluated; ' + row.notEvaluatedReferenceCount + ' not evaluated'"></span></td>
                         </tr>
                       </template>
                     </tbody>
@@ -778,6 +780,7 @@
                   <div class="coverage-chart-stage"><div x-ref="coverageAssociationChart" class="coverage-chart" role="img" aria-label="ODCR association distribution"></div></div>
                   <div class="coverage-association-summary">
                     <div class="coverage-compact-legend" aria-label="ODCR association selections">
+                      <button type="button" :class="{ selected: coverageFacetSelected('association', 'not_evaluated') }" :aria-pressed="coverageFacetSelected('association', 'not_evaluated')" @click="setCoverageFacet('coverage', 'association', 'not_evaluated', $event)">Not evaluated</button>
                       <button type="button" :class="{ selected: coverageFacetSelected('association', 'assigned') }" :aria-pressed="coverageFacetSelected('association', 'assigned')" @click="setCoverageFacet('coverage', 'association', 'assigned', $event)"><span class="coverage-legend-bullet good" aria-hidden="true"></span><span>ODCR assigned</span></button>
                       <button type="button" :class="{ selected: coverageFacetSelected('association', 'not_associated') }" :aria-pressed="coverageFacetSelected('association', 'not_associated')" @click="setCoverageFacet('coverage', 'association', 'not_associated', $event)"><span class="coverage-legend-bullet neutral" aria-hidden="true"></span><span>Not associated</span></button>
                     </div>
@@ -792,7 +795,7 @@
                   <div class="coverage-compact-chart"><div x-ref="coverageDetailsChart" class="coverage-chart" role="img" aria-label="Reservation status distribution"></div></div>
                   <div class="report-table-scroll coverage-details-table-scroll">
                     <table class="report-table report-table-two-column coverage-legend-table" aria-label="Reservation statuses">
-                      <thead><tr><th><button type="button" class="report-sort-button report-sort-header" title="Reservation status" @click="cycleCoverageReportSort('details', 'label')"><span class="report-sort-label">Reservation status</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('details', 'label') || '↕'"></span></button></th><th><button type="button" class="report-sort-button report-sort-header" title="VMs" @click="cycleCoverageReportSort('details', 'count')"><span class="report-sort-label">VMs</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('details', 'count') || '↕'"></span></button></th></tr></thead>
+                      <thead><tr><th><button type="button" class="report-sort-button report-sort-header" title="Reservation status" @click="cycleCoverageReportSort('details', 'label')"><span class="report-sort-label">Reservation status</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('details', 'label') || '↕'"></span></button></th><th><button type="button" class="report-sort-button report-sort-header" title="Resources" @click="cycleCoverageReportSort('details', 'count')"><span class="report-sort-label">Resources</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('details', 'count') || '↕'"></span></button></th></tr></thead>
                       <tbody><template x-for="row in coverageSortedRows('details')" :key="row.key"><tr>
                         <th scope="row"><button type="button" class="report-row-button coverage-legend-label"
                           :class="{ selected: coverageFacetSelected('reservationStatus', row.key) }"
@@ -808,6 +811,7 @@
               </section>
 
               <section class="coverage-report-tile coverage-prerequisites-tile">
+                <p class="muted coverage-evaluation-summary" x-text="coverageEvaluationSummary('prerequisites')"></p>
                 <div class="coverage-report-head">
                   <h2 x-text="coverageReportTitle('ODCR Prerequisites')" :title="coverageReportTitle('ODCR Prerequisites')"></h2>
                 </div>
@@ -815,23 +819,25 @@
                   <div class="coverage-compact-visual">
                     <div class="coverage-compact-chart"><div x-ref="coveragePrerequisitesGroupedChart" class="coverage-chart" role="img" aria-label="Supported and unsupported or unknown prerequisites"></div></div>
                     <div class="coverage-compact-legend" aria-label="Prerequisite status selections">
+                      <button type="button" :class="{ selected: coverageFacetSelected('prerequisiteStatus', 'not_evaluated') }" :aria-pressed="coverageFacetSelected('prerequisiteStatus', 'not_evaluated')" @click="setCoverageFacet('prerequisites', 'prerequisiteStatus', 'not_evaluated', $event)">Not evaluated</button>
                       <button type="button" :class="{ selected: coverageFacetSelected('prerequisiteStatus', 'Supported') }" :aria-pressed="coverageFacetSelected('prerequisiteStatus', 'Supported')" @click="setCoverageFacet('prerequisites', 'prerequisiteStatus', 'Supported', $event)"><span class="coverage-legend-bullet good" aria-hidden="true"></span><span>Supported</span></button>
                       <button type="button" :class="{ selected: coverageFacetSelected('prerequisiteStatus', 'Unsupported') && coverageFacetSelected('prerequisiteStatus', 'Unknown') }" :aria-pressed="coverageFacetSelected('prerequisiteStatus', 'Unsupported') && coverageFacetSelected('prerequisiteStatus', 'Unknown')" @click="setCoverageFacetValues('prerequisites', 'prerequisiteStatus', ['Unsupported', 'Unknown'])"><span class="coverage-legend-bullet bad" aria-hidden="true"></span><span>Unsup. or unkn.</span></button>
                     </div>
                   </div>
                   <div class="report-table-scroll">
                   <table class="report-table report-table-two-column"><thead><tr><th><button type="button" class="report-sort-button report-sort-header" :title="coverageReportGroupLabel" @click="cycleCoverageReportSort('prerequisites', 'label')"><span class="report-sort-label" x-text="coverageReportGroupLabel"></span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('prerequisites', 'label') || '↕'"></span></button></th>
-                    <th><button type="button" class="report-sort-button report-sort-header" title="Unsupported or unknown VMs" @click="cycleCoverageReportSort('prerequisites', 'count')"><span class="report-sort-label">Unsup. or unkn. VMs</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('prerequisites', 'count') || '↕'"></span></button></th>
+                    <th><button type="button" class="report-sort-button report-sort-header" title="Unsupported or unknown resources" @click="cycleCoverageReportSort('prerequisites', 'count')"><span class="report-sort-label">Unsup. or unkn. resources</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('prerequisites', 'count') || '↕'"></span></button></th>
                   </tr></thead><tbody>
                     <template x-for="row in visibleCoveragePrerequisiteRows()" :key="row.key"><tr>
                       <th scope="row"><button type="button" class="report-row-button" :class="{ selected: coverageFacetSelected('dimension', row.key) }" :aria-pressed="coverageFacetSelected('dimension', row.key)" :title="row.label" @click="setCoverageFacet('prerequisites', 'dimension', row.key, $event)" x-text="row.label"></button></th>
-                      <td x-text="row.unsupportedOrUnknownCount"></td>
+                      <td x-text="row.unsupportedOrUnknownCount + ' / ' + row.evaluatedReferenceCount + ' evaluated; ' + row.notEvaluatedReferenceCount + ' not evaluated'"></td>
                     </tr></template>
                   </tbody></table></div>
                 </div>
                 <div class="coverage-none-visual" x-show="coverageReportGroupBy === 'none'">
                   <div class="coverage-chart-stage"><div x-ref="coveragePrerequisitesChart" class="coverage-chart" role="img" aria-label="ODCR prerequisite status distribution"></div></div>
                   <div class="coverage-compact-legend" aria-label="Prerequisite chart selections">
+                    <button type="button" :class="{ selected: coverageFacetSelected('prerequisiteStatus', 'not_evaluated') }" :aria-pressed="coverageFacetSelected('prerequisiteStatus', 'not_evaluated')" @click="setCoverageFacet('prerequisites', 'prerequisiteStatus', 'not_evaluated', $event)">Not evaluated</button>
                     <button type="button" :class="{ selected: coverageFacetSelected('prerequisiteStatus', 'Supported') }" :aria-pressed="coverageFacetSelected('prerequisiteStatus', 'Supported')" @click="setCoverageFacet('prerequisites', 'prerequisiteStatus', 'Supported', $event)"><span class="coverage-legend-bullet good" aria-hidden="true"></span><span>Supported</span></button>
                     <button type="button" :class="{ selected: coverageFacetSelected('prerequisiteStatus', 'Unsupported') && coverageFacetSelected('prerequisiteStatus', 'Unknown') }" :aria-pressed="coverageFacetSelected('prerequisiteStatus', 'Unsupported') && coverageFacetSelected('prerequisiteStatus', 'Unknown')" @click="setCoverageFacetValues('prerequisites', 'prerequisiteStatus', ['Unsupported', 'Unknown'])"><span class="coverage-legend-bullet bad" aria-hidden="true"></span><span>Unsup. or unkn.</span></button>
                   </div>
@@ -840,10 +846,10 @@
 
               <section class="coverage-report-tile coverage-issues-tile">
                 <div class="coverage-report-head"><h2>ODCR Prerequisite Issues</h2></div>
-                <div class="report-table-scroll"><table class="report-table report-table-two-column"><thead><tr><th><button type="button" class="report-sort-button report-sort-header" title="Prerequisite" @click="cycleCoverageReportSort('issues', 'label')"><span class="report-sort-label">Prerequisite</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('issues', 'label') || '↕'"></span></button></th><th><button type="button" class="report-sort-button report-sort-header" title="Unsupported or unknown VMs" @click="cycleCoverageReportSort('issues', 'count')"><span class="report-sort-label">Unsup. or unkn. VMs</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('issues', 'count') || '↕'"></span></button></th></tr></thead><tbody>
+                <div class="report-table-scroll"><table class="report-table report-table-two-column"><thead><tr><th><button type="button" class="report-sort-button report-sort-header" title="Prerequisite" @click="cycleCoverageReportSort('issues', 'label')"><span class="report-sort-label">Prerequisite</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('issues', 'label') || '↕'"></span></button></th><th><button type="button" class="report-sort-button report-sort-header" title="Unsupported or unknown resources" @click="cycleCoverageReportSort('issues', 'count')"><span class="report-sort-label">Unsup. or unkn. resources</span><span class="report-sort-indicator" x-text="coverageReportSortIndicator('issues', 'count') || '↕'"></span></button></th></tr></thead><tbody>
                   <template x-for="row in coverageSortedRows('issues')" :key="row.key"><tr>
                     <th scope="row"><button type="button" class="report-row-button" :disabled="row.referenceCount === 0" :class="{ selected: coverageFacetSelected('prerequisiteIssue', row.key) }" :aria-pressed="coverageFacetSelected('prerequisiteIssue', row.key)" :title="row.label" @click="setCoverageFacet('issues', 'prerequisiteIssue', row.key, $event)" x-text="row.label"></button></th>
-                    <td x-text="row.referenceCount" :title="row.referenceCount + ' VMs'"></td>
+                    <td x-text="row.referenceCount" :title="row.referenceCount + ' resources'"></td>
                   </tr></template>
                 </tbody></table></div>
               </section>
@@ -860,11 +866,13 @@
                   </div>
                 </div>
                 <section class="coverage-report-tile coverage-unassociation-tile">
+                  <p class="muted coverage-evaluation-summary" x-text="coverageEvaluationSummary('unassociation')"></p>
                   <div class="coverage-report-head"><h2 x-text="coverageReportTitle('ODCR Unassociation')" :title="coverageReportTitle('ODCR Unassociation')"></h2></div>
                   <div class="coverage-compact-report coverage-unassociation-grouped" x-show="coverageReportGroupBy !== 'none'">
                     <div class="coverage-compact-visual">
                       <div class="coverage-compact-chart"><div x-ref="coverageUnassociationGroupedChart" class="coverage-chart" role="img" aria-label="ODCR unassociation distribution"></div></div>
                       <div class="coverage-compact-legend" aria-label="ODCR unassociation selections">
+                        <button type="button" :class="{ selected: coverageFacetSelected('association', 'not_evaluated') }" :aria-pressed="coverageFacetSelected('association', 'not_evaluated')" @click="setCoverageFacet('unassociation', 'association', 'not_evaluated', $event)">Not evaluated</button>
                         <button type="button" :class="{ selected: coverageFacetSelected('association', 'not_associated') }" :aria-pressed="coverageFacetSelected('association', 'not_associated')" @click="setCoverageFacet('unassociation', 'association', 'not_associated', $event)"><span class="coverage-legend-bullet neutral" aria-hidden="true"></span><span>Not associated</span></button>
                         <button type="button" :class="{ selected: coverageFacetSelected('association', 'assigned') }" :aria-pressed="coverageFacetSelected('association', 'assigned')" @click="setCoverageFacet('unassociation', 'association', 'assigned', $event)"><span class="coverage-legend-bullet good" aria-hidden="true"></span><span>ODCR assigned</span></button>
                       </div>
@@ -876,13 +884,14 @@
                       </tr></thead>
                       <tbody><template x-for="row in coverageSortedRows('unassociation')" :key="row.key"><tr>
                         <th scope="row"><button type="button" class="report-row-button" :class="{ selected: coverageFacetSelected('dimension', row.key), 'context-unmapped': row.missing }" :aria-pressed="coverageFacetSelected('dimension', row.key)" :title="row.label" @click="setCoverageFacet('unassociation', 'dimension', row.key, $event)" x-text="row.label"></button></th>
-                        <td><strong x-text="coveragePercent(row.unassociatedPercent)"></strong> <span class="muted" x-text="row.unassociatedReferenceCount + ' / ' + row.referenceCount"></span></td>
+                        <td><strong x-text="coveragePercent(row.unassociatedPercent)"></strong> <span class="muted" x-text="row.unassociatedReferenceCount + ' / ' + row.evaluatedReferenceCount + ' evaluated; ' + row.notEvaluatedReferenceCount + ' not evaluated'"></span></td>
                       </tr></template></tbody>
                     </table></div>
                   </div>
                   <div class="coverage-none-visual" x-show="coverageReportGroupBy === 'none'">
                     <div class="coverage-chart-stage"><div x-ref="coverageUnassociationChart" class="coverage-chart" role="img" aria-label="ODCR unassociation distribution"></div></div>
                     <div class="coverage-compact-legend" aria-label="ODCR unassociation selections">
+                      <button type="button" :class="{ selected: coverageFacetSelected('association', 'not_evaluated') }" :aria-pressed="coverageFacetSelected('association', 'not_evaluated')" @click="setCoverageFacet('unassociation', 'association', 'not_evaluated', $event)">Not evaluated</button>
                       <button type="button" :class="{ selected: coverageFacetSelected('association', 'not_associated') }" :aria-pressed="coverageFacetSelected('association', 'not_associated')" @click="setCoverageFacet('unassociation', 'association', 'not_associated', $event)"><span class="coverage-legend-bullet neutral" aria-hidden="true"></span><span>Not associated</span></button>
                       <button type="button" :class="{ selected: coverageFacetSelected('association', 'assigned') }" :aria-pressed="coverageFacetSelected('association', 'assigned')" @click="setCoverageFacet('unassociation', 'association', 'assigned', $event)"><span class="coverage-legend-bullet good" aria-hidden="true"></span><span>ODCR assigned</span></button>
                     </div>
@@ -913,17 +922,18 @@
                 </div>
               </section>
 
-              <div class="coverage-report-empty" x-show="coverageReportView?.referenceCount === 0">No VMs in scope</div>
+              <div class="coverage-report-empty" x-show="coverageReportView?.referenceCount === 0">No resources in scope</div>
             </div>
 
-            <div class="vm-table-frame">
+            <div class="vm-table-frame" @scroll.window.capture="positionCoverageCrgTooltip()"
+              @resize.window="hideCoverageCrgTooltip()">
               <div class="vm-table-scroll">
                 <template x-if="vmsLoading">
-                  <table class="vm-table skeleton-table" aria-label="Loading virtual machines" aria-busy="true">
+                  <table class="vm-table skeleton-table" aria-label="Loading resources" aria-busy="true">
                     <thead>
                       <tr>
                         <th class="vm-selection-header">
-                          <input type="checkbox" disabled aria-label="Select all VMs" />
+                          <input type="checkbox" disabled aria-label="Select all resources" />
                         </th>
                         <th>Name</th>
                         <th>Subscription</th>
@@ -942,6 +952,7 @@
                         <th>Allocation</th>
                         <th>Associated VMs</th>
                         <th>VMSS Flexible</th>
+                        <th>Desired instances</th>
                         <th>Power state</th>
                       </tr>
                     </thead>
@@ -966,23 +977,25 @@
                           <td><span class="skeleton-block"></span></td>
                           <td><span class="skeleton-block"></span></td>
                           <td><span class="skeleton-block"></span></td>
+                          <td><span class="skeleton-block"></span></td>
+                          <td><span class="skeleton-block"></span></td>
                         </tr>
                       </template>
                     </tbody>
                   </table>
                 </template>
                 <template x-if="!vmsLoading && vms.length === 0 && !hasActiveVmFilters">
-                  <div class="empty">No virtual machines you can access.</div>
+                  <div class="empty">No resources you can access.</div>
                 </template>
                 <template x-if="!vmsLoading && vms.length === 0 && hasActiveVmFilters">
-                  <div class="empty">No virtual machines match the selected filters.</div>
+                  <div class="empty">No resources match the selected filters.</div>
                 </template>
                 <template x-if="!vmsLoading && vms.length > 0">
                   <table class="vm-table">
                   <thead>
                     <tr>
                       <th class="vm-selection-header">
-                        <input type="checkbox" aria-label="Select all VMs on the current page"
+                        <input type="checkbox" aria-label="Select all resources on the current page"
                           :checked="allVisibleVmsSelected" x-effect="$el.indeterminate = someVisibleVmsSelected"
                           @click.stop @change="setAllVisibleVmsSelected($event.target.checked)" />
                       </th>
@@ -1071,6 +1084,7 @@
                       <th :aria-sort="vmSort.key === 'isVmssFlexible' ? (vmSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'">
                         <button class="sort-button" @click="cycleVmSort('isVmssFlexible')">VMSS Flexible <span x-text="vmSortIndicator('isVmssFlexible')"></span></button>
                       </th>
+                      <th><button class="sort-button" @click="cycleVmSort('desiredInstanceCount')">Desired instances <span x-text="vmSortIndicator('desiredInstanceCount')"></span></button></th>
                       <th :aria-sort="vmSort.key === 'powerState' ? (vmSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'">
                         <button class="sort-button" @click="cycleVmSort('powerState')">Power state <span x-text="vmSortIndicator('powerState')"></span></button>
                       </th>
@@ -1089,10 +1103,10 @@
                         </td>
                         <td>
                           <span class="resource-name">
-                            <img class="resource-type-icon" :src="resourceTypeIcon(vm.resourceType)" alt=""
+                            <img class="resource-type-icon" :src="resourceTypeIcon(vm.resourceType)" :alt="coverageResourceTypeLabel(vm)"
                               :title="vm.resourceType || 'Azure resource'"
                               @error="useGenericResourceIcon($event)" />
-                            <span x-text="vm.name"></span>
+                            <span x-text="coverageResourceName(vm)"></span>
                           </span>
                         </td>
                         <td x-text="vm.subscriptionName || vm.subscriptionId"></td>
@@ -1123,23 +1137,41 @@
                         </td>
                         <td class="reservation-status-column">
                           <span class="badge status-badge" :class="reservationStatusClass(vm.reservationStatus)"
-                            x-text="vm.reservationStatus"></span>
+                            x-text="vm.reservationStatus ?? 'Not implemented'"></span>
                         </td>
                         <td>
                           <button type="button" class="badge status-badge"
                             :class="prerequisiteStatusClass(vm.odcrSupportabilityStatus) + (hasOdcrDetails(vm) ? ' actionable' : '')"
                             :disabled="!hasOdcrDetails(vm)" @click.stop="openOdcrDetails(vm)"
-                            x-text="vm.odcrSupportabilityStatus || 'Unknown'"
+                            x-text="vm.odcrSupportabilityStatus ?? 'Not implemented'"
                             :title="hasOdcrDetails(vm) ? 'View ODCR prerequisites' : vm.odcrSupportabilityStatus"></button>
                         </td>
-                        <td x-text="vm.capacityReservationGroupName || '—'"></td>
-                        <td x-text="vm.matchingCapacityReservationName || '—'"></td>
+                        <td>
+                          <a x-show="vm.capacityReservationGroupId" :href="resourcePortalUrl(vm.capacityReservationGroupId)"
+                            @click.stop target="_blank" rel="noopener noreferrer"
+                            x-text="vm.capacityReservationGroupName || 'Unavailable name'"></a>
+                          <span x-show="!vm.capacityReservationGroupId">&mdash;</span>
+                          <span x-show="coverageCrgWarning(vm)" class="coverage-crg-warning" tabindex="0" role="img"
+                            @click.stop @keydown.stop :aria-label="coverageCrgWarning(vm)"
+                            :aria-describedby="coverageCrgTooltip?.resourceId === vm.id ? 'coverage-crg-tooltip' : null"
+                            @mouseenter="showCoverageCrgTooltip(vm, $el)"
+                            @mouseleave="if ($el !== $el.ownerDocument.activeElement) hideCoverageCrgTooltip()"
+                            @focus="showCoverageCrgTooltip(vm, $el)"
+                            @blur="hideCoverageCrgTooltip()"
+                            @keydown.escape.stop="hideCoverageCrgTooltip()">&#x26A0;&#xFE0F;</span>
+                        </td>
+                        <td>
+                          <a x-show="vm.matchingCapacityReservationId" :href="resourcePortalUrl(vm.matchingCapacityReservationId)"
+                            @click.stop target="_blank" rel="noopener noreferrer" x-text="vm.matchingCapacityReservationName || 'Unavailable name'"></a>
+                          <span x-show="!vm.matchingCapacityReservationId">&mdash;</span>
+                        </td>
                         <td x-text="reservationAllocationText(vm)" title="Allocated VMs / reserved capacity"></td>
-                        <td x-text="vm.matchingCapacityReservationName ? vm.reservationAssociatedCount : '—'"></td>
-                        <td x-text="vm.isVmssFlexible ? 'Yes' : 'No'"></td>
+                        <td x-text="vm.reservationStatus === null ? 'Not implemented' : vm.matchingCapacityReservationName ? vm.reservationAssociatedCount : '—'"></td>
+                        <td x-text="vmFlexibleText(vm)"></td>
+                        <td x-text="vm.typeDetails?.desiredInstanceCount ?? 'Not applicable'"></td>
                         <td>
                           <span class="badge" :class="vmPowerClass(vm.powerState)"
-                            x-text="vm.powerState || '—'"></span>
+                            x-text="vm.powerState === null ? 'Not implemented' : vm.powerState || '—'"></span>
                         </td>
                       </tr>
                     </template>
@@ -1154,7 +1186,7 @@
                   <label class="vm-page-size">
                     <span>Display count:</span>
                     <select :value="vmPageSize" @change="setVmPageSize($event.target.value)"
-                      aria-label="Virtual machines per page">
+                      aria-label="Resources per page">
                       <option value="20">20</option>
                       <option value="50">50</option>
                       <option value="100">100</option>
@@ -1164,7 +1196,7 @@
                   <span class="vm-selected-count" x-show="selectedVmCount > 0"
                     x-text="selectedVmCount + ' selected'"></span>
                 </div>
-                <nav class="vm-pagination" x-show="filteredVms.length > vmPageSize" aria-label="Virtual machine pages">
+                <nav class="vm-pagination" x-show="filteredVms.length > vmPageSize" aria-label="Resource pages">
                   <button type="button" class="vm-page-button" :disabled="vmPage === 1"
                     @click="setVmPage(1)" aria-label="First page" title="First page">&laquo;</button>
                   <button type="button" class="vm-page-button" :disabled="vmPage === 1"
@@ -1194,6 +1226,13 @@
                   <span class="tooltip-section"
                     x-show="!coverageDecisionHasAudit(coverageDecisionTooltip.vm) && !coverageDecisionTooltip.vm.odcrCoverage?.note">No coverage decision has been recorded</span>
                 </div>
+              </template>
+              <template x-if="coverageCrgTooltip">
+                <div id="coverage-crg-tooltip" x-ref="coverageCrgTooltip"
+                  class="tooltip-content coverage-crg-popover" role="tooltip"
+                  :class="{ above: coverageCrgTooltip.showAbove }"
+                  :style="`left: ${coverageCrgTooltip.left}px; top: ${coverageCrgTooltip.top}px`"
+                  x-text="coverageCrgTooltip.text"></div>
               </template>
             </div>
           </div>
@@ -2442,12 +2481,13 @@
             <div class="drawer-resource-summary">
               <h2 id="coverage-editor-title" x-text="coverageEditorIsBulk ? 'Edit ODCR coverage decision' : 'ODCR coverage'"></h2>
               <div class="drawer-resource-name resource-name" x-show="!coverageEditorIsBulk">
-                <img class="resource-type-icon" :src="resourceTypeIcon(coverageEditorVm.resourceType)" alt=""
+                <img class="resource-type-icon" :src="resourceTypeIcon(coverageEditorVm.resourceType)"
+                  :alt="coverageResourceTypeLabel(coverageEditorVm)" :title="coverageResourceTypeLabel(coverageEditorVm)"
                   @error="useGenericResourceIcon($event)" />
-                <strong x-text="coverageEditorVm.name"></strong>
+                <strong x-text="coverageResourceName(coverageEditorVm)"></strong>
               </div>
               <div class="coverage-bulk-summary" x-show="coverageEditorIsBulk"
-                x-text="coverageEditorVms.length + ' selected VMs'"></div>
+                x-text="coverageEditorVms.length + ' selected resources'"></div>
               <div class="drawer-resource-meta" x-show="!coverageEditorIsBulk">
                 <span><span class="muted">Resource group</span><strong x-text="coverageEditorVm.resourceGroup"></strong></span>
                 <span><span class="muted">Subscription</span><strong x-text="coverageEditorVm.subscriptionName || coverageEditorVm.subscriptionId"></strong></span>

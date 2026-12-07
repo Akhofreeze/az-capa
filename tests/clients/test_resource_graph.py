@@ -84,6 +84,26 @@ def test_graph_query_empty_subscription_scope_fails_closed(post):
     post.assert_not_called()
 
 
+@patch("clients.resource_graph._post")
+def test_graph_query_bounds_subscription_batches_and_keeps_continuations(post):
+    post.side_effect = [
+        {"data": [{"id": "a"}], "$skipToken": "next", "resultTruncated": True},
+        {"data": [{"id": "b"}]},
+        {"data": [{"id": "c"}]},
+    ]
+    assert run_graph_query("resources", "token", subscription_ids=[
+        f"sub-{index}" for index in range(501)
+    ]) == [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+    assert [len(call.args[2]["subscriptions"]) for call in post.call_args_list] == [500, 500, 1]
+    assert post.call_args_list[1].args[2]["options"]["$skipToken"] == "next"
+
+
+@patch("clients.resource_graph._post", return_value={"data": [], "resultTruncated": "true"})
+def test_graph_query_rejects_unrecoverable_truncation(_post):
+    with pytest.raises(RuntimeError, match="truncated"):
+        run_graph_query("resources", "token")
+
+
 @patch("clients.resource_graph.run_graph_query")
 def test_subscription_inventory_normalizes_tags(run_graph_query):
     run_graph_query.return_value = [{

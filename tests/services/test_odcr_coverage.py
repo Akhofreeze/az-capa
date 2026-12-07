@@ -326,9 +326,9 @@ class VmQueryTests(unittest.TestCase):
 
         self.assertEqual("/capacityReservationGroups/group", result["capacityReservationGroupId"])
         self.assertEqual("/capacityReservations/reservation", result["matchingCapacityReservationId"])
-        self.assertEqual("1", result["logicalZone"])
-        self.assertEqual("2", result["physicalZone"])
-        self.assertIs(False, result["isVmssFlexible"])
+        self.assertEqual(["1"], result["logicalZones"])
+        self.assertEqual(["2"], result["physicalZones"])
+        self.assertIs(False, result["typeDetails"]["isVmssFlexible"])
         for field in (
             "deploymentType", "azureSpot", "dedicatedHostId", "dedicatedHost",
             "isOnDedicatedHost", "availabilitySetId", "availabilitySet", "hasAvailabilitySet",
@@ -337,6 +337,7 @@ class VmQueryTests(unittest.TestCase):
             "capacityReservationSupportReason", "reservationLifecycleStatus",
             "matchingCapacityReservationIds", "odcrUnsupportedReasons", "odcrUnknownReasons",
             "odcrUnsupportedRequirementCodes", "odcrUnknownRequirementCodes",
+            "logicalZone", "physicalZone", "isVmssFlexible",
         ):
             self.assertNotIn(field, result)
         self.assertEqual(

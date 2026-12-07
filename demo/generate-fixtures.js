@@ -31,6 +31,15 @@ function unusedHoursForDay(day, seed, deleted) {
   }
 }
 
+function coverageDecision(decision, priority = null) {
+  return decision ? {
+    decision, priority,
+    note: decision === "required" ? "Synthetic workload: review coverage before the next release." : "Synthetic non-critical workload.",
+    updatedAt: "2026-01-29T12:00:00.000Z",
+    updatedBy: { tenantId: "demo", objectId: "demo-editor", displayName: "Demo editor" },
+  } : null;
+}
+
 function generateFixtures() {
   const subscriptions = [
     { id: "00000000-0000-4000-8000-000000000001", name: "Demo - Retail", businessContext: { business_unit: "Retail", environment: "Production" } },
@@ -50,7 +59,7 @@ function generateFixtures() {
   );
   const groups = [];
   const reservations = [];
-  const vms = [];
+  const resources = [];
   for (const [subscriptionIndex, subscription] of subscriptions.entries()) {
     for (const [locationIndex, location] of locations.entries()) {
       const resourceGroup = `rg-demo-${subscriptionIndex + 1}-${location.id}`;
@@ -109,12 +118,12 @@ function generateFixtures() {
             ? [{ key: "regularPriority", status: "Failed" }]
             : [];
         const decision = ["required", "required", "required", "not_required", null, "not_required", null][index];
-        vms.push({
+        resources.push({
           ...common, id: `/subscriptions/${subscription.id}/resourcegroups/${resourceGroup}/providers/microsoft.compute/virtualmachines/${name}`,
           resourceType: "microsoft.compute/virtualmachines", name,
-          vmSize: reservation.vmSize, logicalZone: reservation.logicalZone,
-          physicalZone: reservation.physicalZone,
-          isVmssFlexible: index === 2, powerState: index === 1 || index === 2 ? "VM deallocated" : "VM running",
+          vmSize: reservation.vmSize, logicalZones: reservation.logicalZone ? [reservation.logicalZone] : [],
+          physicalZones: reservation.physicalZone ? [reservation.physicalZone] : [],
+          typeDetails: { isVmssFlexible: index === 2 }, powerState: index === 1 || index === 2 ? "VM deallocated" : "VM running",
           reservationStatus: statuses[index],
           capacityReservationGroupId: associated ? groupId : null,
           capacityReservationGroupName: associated ? groupName : null,
@@ -126,21 +135,64 @@ function generateFixtures() {
           isCapacityReservationAllocated: matched ? [0, 3, 4].includes(index) : null,
           odcrSupportabilityStatus: index === 4 ? "Unknown" : index === 5 ? "Unsupported" : "Supported",
           odcrRequirements: requirement,
-          odcrCoverage: decision ? {
-            decision, priority: decision === "required" ? ["high", "medium", "low"][index] : null,
-            note: decision === "required" ? "Synthetic workload: review coverage before the next release." : "Synthetic non-critical workload.",
-            updatedAt: "2026-01-29T12:00:00.000Z",
-            updatedBy: { tenantId: "demo", objectId: "demo-editor", displayName: "Demo editor" },
-          } : null,
+          odcrCoverage: coverageDecision(decision, decision === "required" ? ["high", "medium", "low"][index] : null),
         });
       }
+      const logicalZones = locationIndex === 0 ? ["1", "2", "3"] : [];
+      const aggregate = {
+        ...common, logicalZones,
+        physicalZones: logicalZones.map((zone) => String((Number(zone) + subscriptionIndex) % 3 + 1)),
+        vmSize: "Standard_D4s_v5", powerState: null,
+        matchingCapacityReservationId: null, matchingCapacityReservationName: null,
+        reservationStatus: null, reservationCapacity: null,
+        reservationAssociatedCount: null, reservationAllocatedCount: null,
+        isCapacityReservationAllocated: null,
+        odcrSupportabilityStatus: null, odcrRequirements: null,
+      };
+      const vmssName = `vmss-demo-${subscriptionIndex + 1}-${location.id}`;
+      const vmssAssociated = subscriptionIndex !== 1;
+      resources.push({
+        ...aggregate,
+        id: `/subscriptions/${subscription.id}/resourcegroups/${resourceGroup}/providers/microsoft.compute/virtualmachinescalesets/${vmssName}`,
+        resourceType: "microsoft.compute/virtualmachinescalesets", name: vmssName,
+        capacityReservationGroupId: vmssAssociated ? groupId : null,
+        capacityReservationGroupName: vmssAssociated ? groupName : null,
+        typeDetails: { desiredInstanceCount: (subscriptionIndex + locationIndex) % 3 === 0 ? 0 : 3 + subscriptionIndex },
+        odcrCoverage: coverageDecision(["required", "not_required", null][subscriptionIndex], subscriptionIndex === 0 ? "high" : null),
+      });
+
+      const clusterName = `aks-demo-${subscriptionIndex + 1}-${location.id}`;
+      const clusterId = `/subscriptions/${subscription.id}/resourcegroups/${resourceGroup}/providers/microsoft.containerservice/managedclusters/${clusterName}`;
+      const poolName = locationIndex === 0 ? "system" : "user";
+      const scenario = subscriptionIndex * locations.length + locationIndex;
+      const poolAssociated = ![1, 5].includes(scenario);
+      const typeDetails = {
+        clusterId, clusterName, nodeResourceGroup: `rg-nodes-demo-${subscriptionIndex + 1}-${location.id}`,
+        desiredInstanceCount: locationIndex === 0 ? 3 : subscriptionIndex === 2 ? 0 : 2 + subscriptionIndex,
+      };
+      if (scenario !== 4) {
+        const backingGroup = scenario === 3
+          ? groups.find((group) => group.subscriptionId === subscription.id && group.location !== location.id)
+          : groups[groups.length - 1];
+        const backingAssociated = ![2, 5].includes(scenario);
+        typeDetails.backingVmssName = `aks-${poolName}-${subscriptionIndex + 1}-${location.id}-vmss`;
+        typeDetails.backingVmssCapacityReservationGroupId = backingAssociated ? backingGroup.id : null;
+        typeDetails.backingVmssCapacityReservationGroupName = backingAssociated ? backingGroup.name : null;
+      }
+      resources.push({
+        ...aggregate, id: `${clusterId}/agentpools/${poolName}`,
+        resourceType: "microsoft.containerservice/managedclusters/agentpools", name: poolName,
+        capacityReservationGroupId: poolAssociated ? groupId : null,
+        capacityReservationGroupName: poolAssociated ? groupName : null,
+        typeDetails, odcrCoverage: coverageDecision(locationIndex === 0 ? "required" : null, locationIndex === 0 ? "medium" : null),
+      });
     }
   }
   return {
     referenceTime: REFERENCE_TIME, subscriptions, locations,
     coverage: {
-      metadata: { ...metadata, schemaVersion: 3, odcrRequirements: { defaultStatus: "Passed", definitions: REQUIREMENTS } },
-      value: vms,
+      metadata: { ...metadata, schemaVersion: 4, odcrRequirements: { defaultStatus: "Passed", definitions: REQUIREMENTS } },
+      value: resources,
     },
     usage: {
       schemaVersion: 2,

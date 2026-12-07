@@ -90,6 +90,12 @@ def run_graph_query(
         ))
         if not subscriptions:
             return []
+        if len(subscriptions) > 500:
+            return [
+                row
+                for start in range(0, len(subscriptions), 500)
+                for row in run_graph_query(kql, token, subscription_ids=subscriptions[start:start + 500])
+            ]
 
     rows: list[dict] = []
     skip_token = None
@@ -104,6 +110,8 @@ def run_graph_query(
         rows.extend(payload.get("data", []) or [])
         skip_token = payload.get("$skipToken")
         if not skip_token:
+            if str(payload.get("resultTruncated", "")).lower() == "true":
+                raise RuntimeError("Resource Graph truncated results without a continuation token.")
             break
     return rows
 

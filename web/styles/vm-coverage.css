@@ -71,6 +71,14 @@
 .coverage-prerequisites-tile { grid-area: prerequisites; border-bottom: 1px solid var(--border); }
 .coverage-issues-tile { grid-area: issues; }
 .coverage-unassociation-tile { height: calc(100% - 34px); }
+.coverage-primary-tile, .coverage-prerequisites-tile, .coverage-unassociation-tile { display: flex; flex-direction: column; }
+.coverage-evaluation-summary { flex: 0 0 auto; margin: 0 0 6px; font-size: 10px; line-height: 1.4; }
+.coverage-primary-tile > .coverage-report-head,
+.coverage-prerequisites-tile > .coverage-report-head,
+.coverage-unassociation-tile > .coverage-report-head { flex-shrink: 0; }
+.coverage-primary-tile > .coverage-compact-report,
+.coverage-prerequisites-tile > .coverage-compact-report,
+.coverage-unassociation-tile > .coverage-compact-report { flex: 1 1 0; height: auto; overflow: auto; }
 .coverage-report-head { display: flex; align-items: center; gap: 7px; min-height: 22px; margin-bottom: 9px; }
 .coverage-report-head h2 { flex: 1 1 auto; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .coverage-report-total { margin-left: auto; color: var(--text-dim); font-size: 11px; }
@@ -174,6 +182,13 @@
 .coverage-none-visual { height: 132px; display: grid; grid-template-columns: 132px minmax(110px, 1fr); align-items: center; justify-content: start; gap: 2px; }
 .coverage-none-visual .coverage-chart-stage { width: 132px; height: 132px; min-height: 132px; }
 .coverage-none-visual .coverage-compact-legend { margin-top: 0; justify-content: center; }
+.coverage-primary-tile > .coverage-none-visual,
+.coverage-prerequisites-tile > .coverage-none-visual,
+.coverage-unassociation-tile > .coverage-none-visual { flex: 1 1 0; min-height: 0; height: auto; grid-template-columns: minmax(0, 132px) minmax(0, 1fr); }
+.coverage-primary-tile .coverage-none-visual .coverage-chart-stage,
+.coverage-prerequisites-tile .coverage-none-visual .coverage-chart-stage,
+.coverage-unassociation-tile .coverage-none-visual .coverage-chart-stage { width: 100%; height: 100%; min-height: 0; }
+.coverage-none-visual .coverage-compact-legend { min-height: 0; max-height: 100%; overflow-y: auto; }
 .coverage-association-grouped { width: 100%; }
 .coverage-association-table th:first-child { width: 48%; }
 .coverage-association-table th:nth-child(2) { width: 18%; }
@@ -183,6 +198,7 @@
 .coverage-unassociation-table th:last-child { width: 48%; }
 .coverage-unassociation-table thead th:not(:first-child) .report-sort-header { justify-content: flex-end; text-align: right; }
 .coverage-association-summary { position: relative; min-width: 0; height: 132px; display: flex; flex-direction: column; align-items: stretch; justify-content: center; }
+.coverage-primary-tile .coverage-association-summary { height: 100%; min-height: 0; padding-bottom: 32px; }
 .coverage-review-indicator { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 7px 3px; border-top: 1px solid var(--border); color: var(--text-dim); font-size: 11px; }
 .coverage-association-summary .coverage-review-indicator { position: absolute; right: 0; bottom: 0; left: 0; }
 .coverage-review-indicator strong { color: var(--text); font-size: 13px; }
@@ -664,7 +680,7 @@ tr:last-child td { border-bottom: none; }
 .coverage-badge { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .coverage-decision-tooltip { position: relative; min-width: 0; border-radius: 3px; }
 .coverage-decision-tooltip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.coverage-decision-popover {
+.coverage-decision-popover, .coverage-crg-popover {
   position: fixed;
   z-index: 1000;
   display: block;
@@ -672,7 +688,16 @@ tr:last-child td { border-bottom: none; }
   transform: none;
   pointer-events: none;
 }
-.coverage-decision-popover.above { transform: translateY(-100%); }
+.coverage-decision-popover.above, .coverage-crg-popover.above { transform: translateY(-100%); }
+.coverage-crg-popover { max-height: calc(100vh - 24px); overflow-y: auto; overflow-wrap: anywhere; white-space: pre-line; }
+.coverage-crg-warning {
+  display: inline-flex;
+  margin-left: 4px;
+  font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+  font-size: 14px;
+  cursor: help;
+}
+.coverage-crg-warning:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .coverage-edit-button {
   flex: 0 0 24px;
   width: 24px;

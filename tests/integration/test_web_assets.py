@@ -9,6 +9,20 @@ from functions.web_bp import WEB_DIR, zzz_spa_fallback
 
 
 class WebAssetTests(unittest.TestCase):
+    def test_shared_resource_icons_are_served_as_svg(self):
+        resources = (WEB_DIR / "js" / "shared" / "resources.js").read_text(encoding="utf-8")
+        for asset in set(re.findall(r'"(icons/[^"]+\.svg)"', resources)):
+            with self.subTest(asset=asset):
+                response = zzz_spa_fallback(func.HttpRequest(
+                    method="GET",
+                    url=f"http://localhost/{asset}",
+                    body=b"",
+                    route_params={"path": asset},
+                ))
+                self.assertEqual(200, response.status_code)
+                self.assertEqual("image/svg+xml", response.mimetype)
+                self.assertEqual((WEB_DIR / asset).read_bytes(), response.get_body())
+
     def test_production_entry_loads_real_transport_before_http_helpers(self):
         index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         transport = (WEB_DIR / "js" / "shared" / "transport.js").read_text(encoding="utf-8")
@@ -177,6 +191,50 @@ class WebAssetTests(unittest.TestCase):
             r"\.scope-options \{[^}]*max-height: 240px;[^}]*overflow-y: auto;",
         )
 
+    def test_coverage_name_is_plain_text_with_accessible_resource_type_icon(self):
+        index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        name_cell = re.search(
+            r'<tr class="vm-selectable-row"[\s\S]*?<td>\s*<span class="resource-name">([\s\S]*?)</td>',
+            index,
+        )
+        self.assertIsNotNone(name_cell)
+        self.assertNotIn("<details", name_cell.group(1))
+        self.assertIn('<span x-text="coverageResourceName(vm)"></span>', name_cell.group(1))
+        self.assertIn(':alt="coverageResourceTypeLabel(vm)"', name_cell.group(1))
+
+    def test_coverage_editor_keeps_decision_controls_without_resource_details(self):
+        index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        drawer = re.search(
+            r'<aside class="details-drawer coverage-editor"[\s\S]*?</aside>',
+            index,
+        )
+        self.assertIsNotNone(drawer)
+        markup = drawer.group(0)
+        self.assertIn(':alt="coverageResourceTypeLabel(coverageEditorVm)"', markup)
+        self.assertIn('coverageResourceName(coverageEditorVm)', markup)
+        self.assertNotIn("<dl", markup)
+        self.assertNotIn("coverageIdentityDetails", markup)
+        self.assertNotIn("Resource ID", markup)
+        self.assertNotIn("typeDetails", markup)
+        self.assertIn('id="coverage-decision-label"', markup)
+        self.assertIn('id="coverage-priority-label"', markup)
+        self.assertIn('id="coverage-note"', markup)
+
+    def test_coverage_crg_warning_uses_accessible_emoji_and_multiline_tooltip(self):
+        index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        styles = (WEB_DIR / "styles" / "vm-coverage.css").read_text(encoding="utf-8")
+        warning = re.search(
+            r'<span x-show="coverageCrgWarning\(vm\)"[\s\S]*?</span>', index,
+        )
+        self.assertIsNotNone(warning)
+        markup = warning.group(0)
+        self.assertIn('class="coverage-crg-warning"', markup)
+        self.assertIn("&#x26A0;&#xFE0F;", markup)
+        self.assertIn(':aria-label="coverageCrgWarning(vm)"', markup)
+        self.assertIn('@focus="showCoverageCrgTooltip(vm, $el)"', markup)
+        self.assertIn('@keydown.escape.stop="hideCoverageCrgTooltip()"', markup)
+        self.assertRegex(styles, r"\.coverage-crg-popover \{[^}]*white-space: pre-line;")
+
     def test_coverage_compact_reports_keep_semantic_tables_and_responsive_charts(self):
         index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         coverage_styles = (WEB_DIR / "styles" / "vm-coverage.css").read_text(encoding="utf-8")
@@ -239,14 +297,14 @@ class WebAssetTests(unittest.TestCase):
         self.assertNotIn(">VMs<", unassociation_header.group(1))
         self.assertNotIn(">Review<", unassociation_header.group(1))
         self.assertIn(">Unassociated<", unassociation_header.group(1))
-        self.assertIn("row.assignedReferenceCount + ' / ' + row.referenceCount", index)
-        self.assertIn("row.unassociatedReferenceCount + ' / ' + row.referenceCount", index)
+        self.assertIn("row.assignedReferenceCount + ' / ' + row.evaluatedReferenceCount", index)
+        self.assertIn("row.unassociatedReferenceCount + ' / ' + row.evaluatedReferenceCount", index)
         self.assertNotIn("coverage-mini-pie-label", index)
         self.assertIn("Reservation status", index)
         self.assertIn("report-table-two-column", index)
         self.assertIn('class="report-sort-label"', index)
-        self.assertIn('title="Unsupported or unknown VMs"', index)
-        self.assertIn("Unsup. or unkn. VMs", index)
+        self.assertIn('title="Unsupported or unknown resources"', index)
+        self.assertIn("Unsup. or unkn. resources", index)
         self.assertNotIn("Hide fully supported rows", index)
         self.assertIn("Coverage decision status", index)
         self.assertIn("Decision recorded", index)

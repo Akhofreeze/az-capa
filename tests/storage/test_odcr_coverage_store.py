@@ -67,6 +67,33 @@ class OdcrCoverageDecisionsStoreTests(unittest.TestCase):
             "PartitionKey eq 'sub-a'", select=_COVERAGE_SELECT,
         )
 
+    def test_existing_vm_and_new_resource_records_use_unchanged_keys_and_audit(self):
+        ids = [
+            VM_1,
+            VM_1.replace("virtualMachines/VM-1", "virtualMachineScaleSets/uniform"),
+            VM_1.replace("Microsoft.Compute/virtualMachines/VM-1",
+                         "Microsoft.ContainerService/managedClusters/cluster/agentPools/system"),
+        ]
+        existing = {
+            "PartitionKey": "sub-a", "RowKey": resource_row_key(VM_1.lower()),
+            "ResourceId": VM_1.lower(), "Decision": "required", "Priority": "low",
+            "Note": "Existing VM record", "UpdatedByDisplayName": "Original editor",
+        }
+        self.table.query_entities.return_value = [existing]
+        self.assertEqual(existing, self.store.get_for_subscriptions(["sub-a"])[VM_1.lower()])
+        entities = self.store.upsert_change(parse_decision_change({
+            "resourceIds": ids, "decision": "required", "priority": "high", "note": "Mixed update",
+        }), self.audit, self.now)
+        self.table.query_entities.return_value = entities
+        loaded = self.store.get_for_subscriptions(["sub-a"])
+        self.assertEqual({value.lower() for value in ids}, set(loaded))
+        for resource_id, entity in loaded.items():
+            self.assertEqual("sub-a", entity["PartitionKey"])
+            self.assertEqual(resource_row_key(resource_id), entity["RowKey"])
+            self.assertEqual("Jane Doe", entity["UpdatedByDisplayName"])
+            self.assertEqual("Mixed update", entity["Note"])
+        self.assertEqual(existing["RowKey"], loaded[VM_1.lower()]["RowKey"])
+
     def test_dense_reads_return_one_decision_per_vm_across_subscription_partitions(self):
         subscriptions = ["sub-a", "sub-b", "sub-c"]
         rows_by_subscription = {}

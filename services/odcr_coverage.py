@@ -75,7 +75,7 @@ _RESERVATION_HTTP = urllib3.PoolManager(
 def vm_list_metadata(business_context: dict | None = None) -> dict:
     """Return definitions shared by all compact VM list rows."""
     return {
-        "schemaVersion": 3,
+        "schemaVersion": 4,
         "odcrRequirements": {
             "defaultStatus": "Passed",
             "definitions": [
@@ -96,11 +96,18 @@ def _as_bool(value) -> bool:
 def project_vm_list_row(row: dict) -> dict:
     """Remove backend working fields and compact repeated prerequisite details."""
     projected = dict(row)
-    projected["logicalZone"] = str(projected.get("logicalZone") or "").strip() or None
-    projected["isVmssFlexible"] = _as_bool(projected.get("isVmssFlexible"))
-    requirements = projected.get("odcrRequirements") or []
+    if projected.get("resourceType") in (None, "microsoft.compute/virtualmachines"):
+        projected["resourceType"] = "microsoft.compute/virtualmachines"
+        zone = str(projected.get("logicalZone") or "").strip()
+        if "logicalZones" not in projected:
+            projected["logicalZones"] = [zone] if zone else []
+            physical = projected.get("physicalZone")
+            projected["physicalZones"] = [physical] if physical else (None if zone else [])
+        if "typeDetails" not in projected:
+            projected["typeDetails"] = {"isVmssFlexible": _as_bool(projected.get("isVmssFlexible"))}
+    requirements = projected.get("odcrRequirements")
     sparse_requirements = []
-    for requirement in requirements:
+    for requirement in requirements or []:
         status = requirement.get("status")
         if status == "Passed":
             continue
@@ -119,7 +126,7 @@ def project_vm_list_row(row: dict) -> dict:
                 result["resourceId"] = resource_id
         sparse_requirements.append(result)
 
-    projected["odcrRequirements"] = sparse_requirements
+    projected["odcrRequirements"] = sparse_requirements if requirements is not None else None
     for field in (
         "deploymentType",
         "azureSpot",
@@ -143,6 +150,17 @@ def project_vm_list_row(row: dict) -> dict:
         "odcrUnknownRequirementCodes",
         "matchingCapacityReservationIds",
         "_physicalZoneResolved",
+        "logicalZone",
+        "physicalZone",
+        "isVmssFlexible",
+        "desiredInstanceCount",
+        "poolName",
+        "clusterName",
+        "nodeResourceGroup",
+        "modelConfiguration",
+        "poolConfiguration",
+        "_backingVmss",
+        "_zonePairs",
     ):
         projected.pop(field, None)
     return projected

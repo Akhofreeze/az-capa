@@ -21,7 +21,10 @@ From the repository root:
 
 Open `http://127.0.0.1:4173/az-capa/`. The command rebuilds the demo, then serves
 only the generated site on loopback. Keep that terminal open; Ctrl+C stops it.
-Use `.\start-demo.ps1 -Port 4174` if the default port is occupied.
+On Windows, if the port is occupied, the script shows the process name and PID
+and asks before stopping it. Enter `y` or `yes` to stop it and continue; pressing
+Enter or declining cancels startup without rebuilding. Only confirm if it is safe
+to stop that process. Use `.\start-demo.ps1 -Port 4174` to leave it running.
 
 To generate static files without starting a server:
 
@@ -70,7 +73,14 @@ the publish command; pushes to `main` do not automatically update the demo.
 
 ## Demo behavior
 
-- 42 VMs across three fictional subscriptions and two regions.
+- 54 canonical resources across three fictional subscriptions and two regions:
+  42 VMs, six standalone Uniform VM scale sets, and six AKS node pools.
+- Zonal and regional aggregates, zero-scale VMSS/user pools, and required,
+  not-required, and unmarked coverage decisions. Aggregate evaluation stays
+  explicitly not implemented; configured instance counts are not allocation counts.
+- AKS pool/backing CRG examples include matching references, different references,
+  pool-only/backing-only configuration, no configuration, and missing comparison
+  evidence. The CRG column always uses the pool reference.
 - Six reservation groups and 24 reservations, including six deleted reservations.
 - Representative prerequisite and reservation states, Business Context values,
   and 30 daily synthetic usage values with rolling 1/7/30-day totals.
@@ -117,7 +127,7 @@ With the project's existing Python development environment, also run:
 .\.venv\Scripts\python.exe -m pytest tests\integration\test_demo_contracts.py tests\integration\test_report_model.py tests\integration\test_web_assets.py -q
 ```
 
-Backend contract tests check prerequisite metadata, compact VM projection, valid
+Backend contract tests check prerequisite metadata, mixed-resource projection, valid
 decision payloads, rolling usage metrics, and reservation lifecycle consistency
 using synthetic instance views. They do not contact Azure.
 
@@ -128,6 +138,8 @@ Browser smoke checklist:
 2. Filter by subscription, location, and Business Context; compare scope across
    reports and verify it survives reload.
 3. Use report facets, grouping, search, zone switching, pagination, and CSV export.
+   Filter Resource type to see six VMSS or six AKS pools; inspect zero counts,
+   the decision-focused editor, not-evaluated report counts, and AKS CRG warnings.
 4. Save single/bulk decisions and clear one; reload and verify persistence.
 5. In Usage, switch groups/reservations and hours/cost; include deleted records.
 6. Visit Settings, Allocation Events, and an unknown hash directly; expect Coverage.

@@ -2,8 +2,8 @@
 
 ## Status and purpose
 
-Iteration-one implementation plan finalized on 2026-12-07; application code is
-not yet implemented. The
+Iteration-one implementation plan finalized on 2026-12-07 and implemented with
+repository-owned sanitized regression cases. The
 [feature specification](../specs/odcr-coverage-resource-types.md) owns the
 target contract and behavior. Existing VM features are preserved while API and
 frontend consumers migrate together, without old-schema compatibility code.
@@ -31,6 +31,57 @@ expected canonical rows for future tests. The original-tenant discovery is in
 `odcr-vmss-aks-arg-evidence.json`. These files are not repository fixtures or
 application API contracts; keep raw tenant-specific evidence out of commits.
 
+### Application verification
+
+Iteration-one implementation was checked locally on 2026-12-07:
+
+- Full repository pytest run: **654 passed, 143 subtests passed**.
+- Final affected Coverage, ARG, decision/storage, frontend-model, demo-contract
+  and web-asset tests: **122 passed, 141 subtests passed**.
+- `node --test demo\tests\demo.test.js`: **11 passed**, including static packaging.
+- `git diff --check` and Pylance syntax checks passed.
+- Integrated-browser checks with an in-memory sanitized mixed inventory verified
+  type filtering, zero desired count, not-evaluated populations, resource icons,
+  pool identity/backing-CRG details, warning hover/keyboard focus, and pool editing.
+
+Architecture-review follow-up on 2026-12-07:
+
+- Affected service, endpoint, frontend-model, asset, demo-contract and discovery
+  tests: **92 passed, 141 subtests passed**. Static demo tests: **11 passed**.
+- Inventory fan-out and mixed-resource decision visibility now live in services;
+  listing and authorization continue to share canonical ownership reconciliation.
+- Coverage-only frontend helpers are feature-owned. Null-evaluation facets use
+  stable `not_evaluated` keys independently of their display label.
+- Resource type follows Deployment. Names have no disclosure; only the accessible
+  icon identifies type in the Name column. The decision-focused editor retains
+  the icon/name and existing header context, without resource-type fields, ARM
+  IDs or additional resource details.
+- Browser assertions at 1440px and 390px confirmed nonblank charts, zero clipped
+  legend buttons, viewport-contained CRG tooltips, keyboard focus/Escape, and
+  not-evaluated selection/clearing. Warning positioning follows focus scrolling.
+  Grouped legend controls remain keyboard-reachable through their scroll viewport.
+
+Chart-selection and local decision follow-up on 2026-12-07:
+
+- Vendored ECharts runtime tests verify persistent selection and clearing for
+  grouped/ungrouped charts, including Not evaluated slices. Browser checks
+  confirm segment and legend clicks select and clear the same report facet.
+- A controlled VM decision round-trip against the running local API verified
+  Required, priority edits, Not required, clearing, reloads and audit metadata.
+  Decision storage was verified as loopback Azurite before writing. The
+  test-created entity was removed with ETag protection, and the API confirmed
+  the VM's original unmarked state was restored. No Azure resource was modified.
+- Frontend-model/web-asset tests: **55 passed, 47 subtests passed**.
+  Static demo tests: **14 passed**.
+
+The repository-owned fixture is `tests/fixtures/odcr-resource-inventory.json`. Synthetic
+multiple-model/replacement cases verify identity invariants, not Azure lifecycle
+claims. Existing VM storage keys/audit and version-1 browser preferences are
+covered by repository regression tests. No live Azure queries, provisioning,
+decision-table changes or production deployment were performed for this slice.
+Post-deployment confirmation against an existing real VM decision remains a
+release check, not a local-test claim.
+
 ## Iteration-one implementation plan
 
 The [aligned response contract](../specs/odcr-coverage-resource-types.md#aligned-response-contract)
@@ -55,7 +106,8 @@ feature or authorize new Azure provisioning.
   Common pool `name` is its pool name; do not duplicate it in details.
 - Preserve shared decision/audit and Business Context contracts. Keep ownership
   evidence and backing inventories as backend working data. Only the observed
-  backing CRG ID/name is added to AKS `typeDetails` for details and a tooltip.
+  backing CRG ID/name and matched VMSS name are added to AKS `typeDetails` for
+  the mismatch tooltip.
 - Use bounded parallel ARG discovery, then reconcile subscription + node RG +
   ownership tag in memory before logical-resource filters. Derive each pool's
   documented ARM address from its caller-visible cluster/profile; do not add
@@ -66,16 +118,20 @@ feature or authorize new Azure provisioning.
 - Resolve model CRG for VM/VMSS; AKS common fields use the pool property only,
   never the backing reference as fallback. When a backing model is uniquely
   resolved, include `typeDetails.backingVmssCapacityReservationGroupId` and
-  `backingVmssCapacityReservationGroupName` (null for absent ID/unavailable name).
+  `backingVmssCapacityReservationGroupName` (null for absent ID/unavailable name),
+  plus `backingVmssName` from the existing inventory.
   Omit them when backing comparison evidence is unavailable.
-- Show the backing reference in AKS details. If the backing **CRG ID** differs
-  from the pool-configured **CRG ID**, including one absent reference, show a warning icon next to the CRG name
-  or dash. Tooltip/focus text explains both observed configurations and the
-  backing CRG reference. Compare IDs case-insensitively. No drawer, warning
+- Keep resource details out of the coverage decision editor. If the backing **CRG ID** differs
+  from the pool-configured **CRG ID**, including one absent reference, show a
+  warning emoji next to the CRG name or dash. The multiline tooltip says that
+  Capacity Reservation Group configurations differ, then lists `Node pool CRG:`
+  and `VMSS CRG:` with full IDs or `None`, and the VMSS name in parentheses on
+  the VMSS line. Do not mention ARG in user-facing warning text.
+  Compare IDs case-insensitively. No drawer, warning
   object or new ARM calls; do not label the configuration unsupported or claim
   persistent drift/allocation failure. Missing comparison evidence is not
   itself a mismatch.
-- Deliver rows, icons, identity cards, configured CRG names and links,
+- Deliver rows, icons, configured CRG names and links,
   applicable filters/local type filter, coverage editing and planning tiles.
   Default to all three types. One VMSS/pool counts as one resource, including
   at zero instances. Preserve existing VM features, not just backend calculations.
@@ -422,7 +478,8 @@ fixtures for that observed shape rather than an unsupported infrastructure edit.
 | X05 | P1 | Shared-reservation pressure from two disposable standalone consumers | Establish per-workload intersections versus shared totals; remain within the approved maximum and avoid attributing a shared reservation's full capacity to each row |
 
 Application icons, filters, decision writes and dashboard rendering were not
-implemented during the lab. The retained sanitized evidence covers unattached/
+implemented during the lab; they are now covered by application regression tests.
+The retained sanitized evidence covers unattached/
 attached VMSS, partial model application, zero instances, AKS creation, pool
 addition and pool update. Its expected canonical IDs and resource weights
 support implementation tests; the observation bundle is not the target API
