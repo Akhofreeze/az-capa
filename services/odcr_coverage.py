@@ -14,6 +14,9 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import urllib3
+from services.odcr_prerequisites import (
+    VM, VMSS, POOL, RESOURCE_TYPES, evaluate, validate_results,
+)
 
 logging.getLogger("urllib3.connectionpool").setLevel(logging.WARNING)
 
@@ -53,8 +56,8 @@ _ODCR_REQUIREMENT_DEFINITIONS = {
         "failureReason": "Proximity placement groups are an unsupported ODCR deployment constraint.",
     },
     "ultraDisk": {
-        "label": "No Ultra Disk Storage",
-        "failureReason": "Azure Ultra Disk Storage isn't supported with ODCR.",
+        "label": "Ultra Disk capability disabled",
+        "failureReason": "Ultra capability is enabled and is not supported by ODCR.",
     },
     "legacyVMNVA": {
         "label": "Eligible for the ODCR capacity SLA (no LegacyVMNVA tag)",
@@ -65,7 +68,16 @@ _ODCR_REQUIREMENT_DEFINITIONS = {
         "label": "VM SKU supports ODCR",
         "failureReason": "This VM SKU doesn't support on-demand capacity reservations in this region.",
     },
+    "hibernation": {
+        "label": "Hibernation capability disabled",
+        "failureReason": "Hibernation capability is enabled. Azure does not support associating this VM with a capacity reservation group.",
+    },
 }
+for _key, _definition in _ODCR_REQUIREMENT_DEFINITIONS.items():
+    _definition["applicableResourceTypes"] = (
+        [VM] if _key in {"availabilitySet", "hibernation"} else
+        [VMSS, POOL] if _key == "vmssPlacementModel" else list(RESOURCE_TYPES)
+    )
 _RESERVATION_HTTP = urllib3.PoolManager(
     maxsize=_RESERVATION_MAX_CONCURRENCY,
     block=True,
@@ -77,7 +89,6 @@ def vm_list_metadata(business_context: dict | None = None) -> dict:
     return {
         "schemaVersion": 4,
         "odcrRequirements": {
-            "defaultStatus": "Passed",
             "definitions": [
                 {"key": key, **definition}
                 for key, definition in _ODCR_REQUIREMENT_DEFINITIONS.items()
@@ -94,10 +105,9 @@ def _as_bool(value) -> bool:
 
 
 def project_vm_list_row(row: dict) -> dict:
-    """Remove backend working fields and compact repeated prerequisite details."""
+    """Remove backend working fields while retaining every explicit check."""
     projected = dict(row)
-    if projected.get("resourceType") in (None, "microsoft.compute/virtualmachines"):
-        projected["resourceType"] = "microsoft.compute/virtualmachines"
+    if projected.get("resourceType") == VM:
         zone = str(projected.get("logicalZone") or "").strip()
         if "logicalZones" not in projected:
             projected["logicalZones"] = [zone] if zone else []
@@ -105,28 +115,26 @@ def project_vm_list_row(row: dict) -> dict:
             projected["physicalZones"] = [physical] if physical else (None if zone else [])
         if "typeDetails" not in projected:
             projected["typeDetails"] = {"isVmssFlexible": _as_bool(projected.get("isVmssFlexible"))}
+    validate_results(projected, _ODCR_REQUIREMENT_DEFINITIONS)
     requirements = projected.get("odcrRequirements")
-    sparse_requirements = []
+    explicit_requirements = []
     for requirement in requirements or []:
         status = requirement.get("status")
-        if status == "Passed":
-            continue
         key = requirement.get("key")
         result = {"key": key, "status": status}
         definition = _ODCR_REQUIREMENT_DEFINITIONS.get(key, {})
         reason = requirement.get("reason")
         if reason and reason != definition.get("failureReason"):
             result["reason"] = reason
-        if status in {"Failed", "Unknown"}:
-            observed_value = requirement.get("observedValue")
-            resource_id = requirement.get("resourceId")
-            if observed_value:
-                result["observedValue"] = observed_value
-            if resource_id:
-                result["resourceId"] = resource_id
-        sparse_requirements.append(result)
+        observed_value = requirement.get("observedValue")
+        resource_id = requirement.get("resourceId")
+        if observed_value is not None:
+            result["observedValue"] = observed_value
+        if resource_id:
+            result["resourceId"] = resource_id
+        explicit_requirements.append(result)
 
-    projected["odcrRequirements"] = sparse_requirements if requirements is not None else None
+    projected["odcrRequirements"] = explicit_requirements if requirements is not None else None
     for field in (
         "deploymentType",
         "azureSpot",
@@ -161,6 +169,14 @@ def project_vm_list_row(row: dict) -> dict:
         "poolConfiguration",
         "_backingVmss",
         "_zonePairs",
+        "_prerequisiteConfiguration",
+        "_prerequisiteKeys",
+        "_prerequisiteSourceUsable",
+        "_tagEvidenceUsable",
+        "_backingEvidenceReason",
+        "_skuRecord",
+        "_skuLookupReason",
+        "_skuSourceUsable",
     ):
         projected.pop(field, None)
     return projected
@@ -240,9 +256,19 @@ def build_vm_graph_query(
 | extend vmResourceId = tolower(id)
 | extend logicalZone = tostring(zones[0])
 | extend vmSize = tostring(properties.hardwareProfile.vmSize)
+| extend _skuSourceUsable = gettype(properties.hardwareProfile) == 'dictionary'
+    and gettype(properties.hardwareProfile.vmSize) == 'string'
 | extend deploymentType = iif(isempty(logicalZone), 'Regional', strcat('Zone ', logicalZone))
 | extend isVmssFlexible = isnotnull(properties.virtualMachineScaleSet)
-| extend azureSpot = isnotempty(properties.evictionPolicy)
+| extend _prerequisiteSourceUsable = gettype(properties) == 'dictionary',
+    _prerequisiteKeys = bag_keys(properties),
+    _prerequisiteConfiguration = bag_pack(
+        'priority', properties.priority,
+        'host', properties.host, 'hostGroup', properties.hostGroup,
+        'availabilitySet', properties.availabilitySet,
+        'proximityPlacementGroup', properties.proximityPlacementGroup,
+        'additionalCapabilities', properties.additionalCapabilities)
+| extend azureSpot = properties.priority in~ ('Spot', 'Low', 'SpotPlus')
 | extend dedicatedHostId = tostring(properties.host.id)
 | extend dedicatedHost = extract('/hosts/([^/]+)', 1, dedicatedHostId)
 | extend isOnDedicatedHost = isnotempty(dedicatedHostId)
@@ -252,8 +278,8 @@ def build_vm_graph_query(
 | extend proximityPlacementGroupId = tostring(properties.proximityPlacementGroup.id)
 | extend proximityPlacementGroup = extract('/proximityPlacementGroups/([^/]+)', 1, proximityPlacementGroupId)
 | extend hasProximityPlacementGroup = isnotempty(proximityPlacementGroupId)
-| extend hasUltraDiskStorageAttached = tostring(properties.storageProfile.dataDisks) contains 'UltraSSD_LRS'
-| extend hasLegacyVMNVATag = bag_has_key(tags, 'LegacyVMNVA')
+| extend _tagEvidenceUsable = gettype(tags) == 'dictionary' or isnull(tags)
+| extend hasLegacyVMNVATag = coalesce(array_index_of(parse_json(tolower(tostring(bag_keys(tags)))), 'legacyvmnva'), -1) >= 0
 | extend capacityReservationGroupId = tolower(tostring(properties.capacityReservation.capacityReservationGroup.id))
 | extend powerState = tostring(properties.extended.instanceView.powerState.displayStatus)
 {computed_filter_kql}
@@ -271,6 +297,7 @@ def build_vm_graph_query(
     location,
     logicalZone,
     vmSize,
+    _skuSourceUsable,
     isVmssFlexible,
     azureSpot,
     dedicatedHostId,
@@ -282,7 +309,10 @@ def build_vm_graph_query(
     proximityPlacementGroupId,
     proximityPlacementGroup,
     hasProximityPlacementGroup,
-    hasUltraDiskStorageAttached,
+    _prerequisiteSourceUsable,
+    _prerequisiteKeys,
+    _prerequisiteConfiguration,
+    _tagEvidenceUsable,
     hasLegacyVMNVATag,
     capacityReservationGroupId,
     powerState
@@ -543,108 +573,9 @@ def enrich_vm_reservation_lifecycle(rows: list[dict], token: str) -> list[dict]:
 
 
 def apply_odcr_eligibility(rows: list[dict]) -> list[dict]:
-    """Attach ODCR prerequisite results and override unsupported VM statuses."""
+    """Attach exhaustive configuration prerequisites without changing reservations."""
     for row in rows:
-        requirements = [
-            {
-                "key": "regularPriority",
-                "label": _ODCR_REQUIREMENT_DEFINITIONS["regularPriority"]["label"],
-                "status": "Failed" if _as_bool(row.get("azureSpot")) else "Passed",
-                "observedValue": f"Azure Spot: {'Yes' if _as_bool(row.get('azureSpot')) else 'No'}",
-                "reason": _ODCR_REQUIREMENT_DEFINITIONS["regularPriority"]["failureReason"]
-                if _as_bool(row.get("azureSpot")) else None,
-                "resourceId": row.get("id"),
-            },
-            {
-                "key": "dedicatedHost",
-                "label": _ODCR_REQUIREMENT_DEFINITIONS["dedicatedHost"]["label"],
-                "status": "Failed" if _as_bool(row.get("isOnDedicatedHost")) else "Passed",
-                "observedValue": row.get("dedicatedHost") or "No dedicated host",
-                "reason": _ODCR_REQUIREMENT_DEFINITIONS["dedicatedHost"]["failureReason"]
-                if _as_bool(row.get("isOnDedicatedHost")) else None,
-                "resourceId": row.get("dedicatedHostId") or None,
-            },
-            {
-                "key": "availabilitySet",
-                "label": _ODCR_REQUIREMENT_DEFINITIONS["availabilitySet"]["label"],
-                "status": "Failed" if _as_bool(row.get("hasAvailabilitySet")) else "Passed",
-                "observedValue": row.get("availabilitySet") or "No availability set",
-                "reason": _ODCR_REQUIREMENT_DEFINITIONS["availabilitySet"]["failureReason"]
-                if _as_bool(row.get("hasAvailabilitySet")) else None,
-                "resourceId": row.get("availabilitySetId") or None,
-            },
-            {
-                "key": "proximityPlacementGroup",
-                "label": _ODCR_REQUIREMENT_DEFINITIONS["proximityPlacementGroup"]["label"],
-                "status": "Failed" if _as_bool(row.get("hasProximityPlacementGroup")) else "Passed",
-                "observedValue": row.get("proximityPlacementGroup") or "No proximity placement group",
-                "reason": _ODCR_REQUIREMENT_DEFINITIONS["proximityPlacementGroup"]["failureReason"]
-                if _as_bool(row.get("hasProximityPlacementGroup")) else None,
-                "resourceId": row.get("proximityPlacementGroupId") or None,
-            },
-            {
-                "key": "ultraDisk",
-                "label": _ODCR_REQUIREMENT_DEFINITIONS["ultraDisk"]["label"],
-                "status": "Failed" if _as_bool(row.get("hasUltraDiskStorageAttached")) else "Passed",
-                "observedValue": f"Ultra Disk attached: {'Yes' if _as_bool(row.get('hasUltraDiskStorageAttached')) else 'No'}",
-                "reason": _ODCR_REQUIREMENT_DEFINITIONS["ultraDisk"]["failureReason"]
-                if _as_bool(row.get("hasUltraDiskStorageAttached")) else None,
-                "resourceId": row.get("id"),
-            },
-            {
-                "key": "legacyVMNVA",
-                "label": _ODCR_REQUIREMENT_DEFINITIONS["legacyVMNVA"]["label"],
-                "status": "Failed" if _as_bool(row.get("hasLegacyVMNVATag")) else "Passed",
-                "observedValue": f"LegacyVMNVA tag: {'Yes' if _as_bool(row.get('hasLegacyVMNVATag')) else 'No'}",
-                "reason": _ODCR_REQUIREMENT_DEFINITIONS["legacyVMNVA"]["failureReason"]
-                if _as_bool(row.get("hasLegacyVMNVATag")) else None,
-                "resourceId": row.get("id"),
-            },
-            {
-                "key": "vmssPlacementModel",
-                "label": _ODCR_REQUIREMENT_DEFINITIONS["vmssPlacementModel"]["label"],
-                "status": "Not applicable",
-                "observedValue": "Standalone VM inventory",
-                "reason": None,
-                "resourceId": None,
-            },
-            {
-                "key": "vmSkuSupport",
-                "label": _ODCR_REQUIREMENT_DEFINITIONS["vmSkuSupport"]["label"],
-                "status": (
-                    "Passed" if row.get("capacityReservationSupported") is True
-                    else "Failed" if row.get("capacityReservationSupported") is False
-                    else "Unknown"
-                ),
-                "observedValue": (
-                    f"{row.get('vmSize') or 'Unknown VM size'} in "
-                    f"{row.get('location') or 'unknown location'}: "
-                    + (
-                        "Supported" if row.get("capacityReservationSupported") is True
-                        else "Not supported" if row.get("capacityReservationSupported") is False
-                        else "Unknown"
-                    )
-                ),
-                "reason": (
-                    _ODCR_REQUIREMENT_DEFINITIONS["vmSkuSupport"]["failureReason"]
-                    if row.get("capacityReservationSupported") is False
-                    else row.get("capacityReservationSupportReason")
-                    if row.get("capacityReservationSupported") is None
-                    else None
-                ),
-                "resourceId": None,
-            },
-        ]
-        row["odcrRequirements"] = requirements
-        failed = [requirement for requirement in requirements if requirement["status"] == "Failed"]
-        unknown = [requirement for requirement in requirements if requirement["status"] == "Unknown"]
-        row["odcrUnsupportedReasons"] = [requirement["label"] for requirement in failed]
-        row["odcrUnknownReasons"] = [
-            requirement.get("reason") or requirement["label"] for requirement in unknown
-        ]
-        row["odcrSupportabilityStatus"] = (
-            "Unsupported" if failed else "Unknown" if unknown else "Supported"
-        )
+        evaluate(row, _ODCR_REQUIREMENT_DEFINITIONS)
     return rows
 
 

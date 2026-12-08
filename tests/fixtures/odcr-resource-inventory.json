@@ -9,10 +9,13 @@
       "location": "swedencentral",
       "logicalZones": ["3", "1", "2"],
       "vmSize": "Standard_D2as_v5",
+      "_skuSourceUsable": true,
       "desiredInstanceCount": 0,
       "poolName": "system",
       "capacityReservationGroupId": "/subscriptions/sub-a/resourcegroups/capacity/providers/microsoft.compute/capacityreservationgroups/backing",
-      "modelConfiguration": {"singlePlacementGroup": false, "upgradePolicy": {"mode": "Manual"}}
+      "_tagEvidenceUsable": true,
+      "hasLegacyVMNVATag": false,
+      "modelConfiguration": {"singlePlacementGroup": false, "platformFaultDomainCount": 1, "virtualMachineProfile": {}, "upgradePolicy": {"mode": "Manual"}}
     },
     {
       "id": "/subscriptions/sub-a/resourcegroups/application/providers/microsoft.compute/virtualmachinescalesets/standalone",
@@ -23,10 +26,13 @@
       "location": "swedencentral",
       "logicalZones": ["3", "1", "1", "2"],
       "vmSize": "Standard_D2as_v5",
+      "_skuSourceUsable": true,
       "desiredInstanceCount": 0,
       "poolName": "",
       "capacityReservationGroupId": null,
-      "modelConfiguration": {"singlePlacementGroup": false}
+      "_tagEvidenceUsable": true,
+      "hasLegacyVMNVATag": false,
+      "modelConfiguration": {"singlePlacementGroup": false, "platformFaultDomainCount": 1, "virtualMachineProfile": {}}
     }
   ],
   "pools": [
@@ -41,6 +47,7 @@
       "location": "swedencentral",
       "logicalZones": ["3", "1", "2"],
       "vmSize": "Standard_D2as_v5",
+      "_skuSourceUsable": true,
       "desiredInstanceCount": 0,
       "capacityReservationGroupId": null,
       "poolConfiguration": {"name": "system", "type": "VirtualMachineScaleSets", "count": 0}

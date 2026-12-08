@@ -109,6 +109,69 @@ class ComputeSkuBlobStoreTests(unittest.TestCase):
 
         manifest_blob.upload_blob.assert_not_called()
 
+    def test_reservation_type_evidence_survives_snapshot_reload_without_migrating_old_rows(self):
+        values = [
+            "Open,Targeted", None, "", " ", False, 0, [], {},
+            ["Targeted"], {"types": ["Targeted"]}, "FutureType",
+        ]
+        catalog = [
+            {
+                "name": f"Standard_Test{index}",
+                "location": "eastus",
+                "capacityReservationSupported": False,
+                "supportedCapacityReservationTypes": value,
+            }
+            for index, value in enumerate(values)
+        ]
+        catalog.append({"name": "Standard_Old", "location": "eastus", "capacityReservationSupported": True})
+        blobs = {}
+        container = MagicMock()
+
+        def blob(name):
+            if name not in blobs:
+                blobs[name] = MagicMock()
+                blobs[name].get_blob_properties.return_value = SimpleNamespace(etag='"etag"')
+
+                def upload(data, **_kwargs):
+                    blobs[name].download_blob.return_value.readall.return_value = data
+                    return {"etag": '"etag"'}
+
+                blobs[name].upload_blob.side_effect = upload
+            return blobs[name]
+
+        container.get_blob_client.side_effect = blob
+        writer = ComputeSkuBlobStore(lambda: "compute-skus")
+        writer._container_cache = container
+        generation = writer.publish_catalog(catalog, "sub-a", {})
+        reader = ComputeSkuBlobStore(lambda: "compute-skus")
+        reader._container_cache = container
+
+        matches, errors = reader.find_pairs({(row["name"], "eastus") for row in catalog} | {("missing", "eastus")})
+
+        self.assertEqual({}, errors)
+        self.assertEqual(len(catalog), len(matches))
+        self.assertNotIn(("missing", "eastus"), matches)
+        self.assertEqual(generation, reader.get_state()["activeGeneration"])
+        for expected in catalog:
+            actual = matches[(expected["name"].lower(), "eastus")]
+            self.assertEqual(expected, actual)
+            self.assertEqual(expected, reader.find(expected["name"], "eastus")[0])
+            if "supportedCapacityReservationTypes" in expected:
+                self.assertIs(type(expected["supportedCapacityReservationTypes"]), type(actual["supportedCapacityReservationTypes"]))
+            else:
+                self.assertNotIn("supportedCapacityReservationTypes", actual)
+
+    def test_missing_catalog_and_read_failure_return_errors_not_null_records(self):
+        for failure in (None, RuntimeError("read failed")):
+            with self.subTest(failure=failure):
+                store = ComputeSkuBlobStore(lambda: "compute-skus")
+                store._snapshot = MagicMock(return_value=None, side_effect=failure)
+
+                matches, errors = store.find_pairs({("Standard_D2s_v5", "eastus")})
+
+                self.assertEqual({}, matches)
+                self.assertIn(("standard_d2s_v5", "eastus"), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

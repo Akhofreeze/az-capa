@@ -17,7 +17,21 @@ from services.odcr_coverage import (
     project_vm_list_row,
     reconcile_vm_reservations,
     zone_mapping_pairs,
+    vm_list_metadata,
 )
+
+def native_vm(config=None, **overrides):
+    config = {} if config is None else config
+    return {
+        "id": "/vm/1", "resourceType": "microsoft.compute/virtualmachines",
+        "vmSize": "Standard_D2s_v5", "location": "eastus",
+        "_prerequisiteSourceUsable": True, "_prerequisiteConfiguration": config,
+        "_prerequisiteKeys": list(config), "_tagEvidenceUsable": True,
+        "hasLegacyVMNVATag": False,
+        "_skuSourceUsable": True,
+        "_skuRecord": {"supportedCapacityReservationTypes": "Targeted"},
+        **overrides,
+    }
 
 
 class VmQueryTests(unittest.TestCase):
@@ -35,15 +49,18 @@ class VmQueryTests(unittest.TestCase):
         self.assertNotIn("deploymentType,", query)
         self.assertIn("powerState", query)
         self.assertIn("isVmssFlexible = isnotnull(properties.virtualMachineScaleSet)", query)
-        self.assertIn("azureSpot = isnotempty(properties.evictionPolicy)", query)
+        self.assertIn("azureSpot = properties.priority in~", query)
+        self.assertNotIn("evictionPolicy", query)
         self.assertIn("dedicatedHostId = tostring(properties.host.id)", query)
         self.assertIn("isOnDedicatedHost = isnotempty(dedicatedHostId)", query)
         self.assertIn("availabilitySetId = tostring(properties.availabilitySet.id)", query)
         self.assertIn("hasAvailabilitySet = isnotempty(availabilitySetId)", query)
         self.assertIn("proximityPlacementGroupId = tostring(properties.proximityPlacementGroup.id)", query)
         self.assertIn("hasProximityPlacementGroup = isnotempty(proximityPlacementGroupId)", query)
-        self.assertIn("hasUltraDiskStorageAttached", query)
-        self.assertIn("bag_has_key(tags, 'LegacyVMNVA')", query)
+        self.assertNotIn("storageProfile.dataDisks", query)
+        self.assertIn("'additionalCapabilities', properties.additionalCapabilities", query)
+        self.assertIn("bag_keys(tags)", query)
+        self.assertIn("'legacyvmnva'", query)
         self.assertIn("capacityReservationGroupId", query)
         self.assertNotIn("capacityReservationGroupName", query)
         self.assertNotIn("matchingCapacityReservationIds", query)
@@ -245,13 +262,13 @@ class VmQueryTests(unittest.TestCase):
         self.assertEqual(["vm1"], [row["id"] for row in filtered])
 
     def test_odcr_eligibility_overrides_status_for_hard_failures(self):
-        rows = [{
+        rows = [native_vm({"priority": "Spot"}, **{
             "id": "/vm/1", "vmSize": "Standard_D2s_v5",
             "reservationStatus": "Allocated, within capacity", "azureSpot": 1,
             "isOnDedicatedHost": 0, "hasAvailabilitySet": 0,
             "hasProximityPlacementGroup": 0, "hasUltraDiskStorageAttached": 0,
-            "hasLegacyVMNVATag": 1, "capacityReservationSupported": True,
-        }]
+            "hasLegacyVMNVATag": True, "capacityReservationSupported": True,
+        })]
 
         result = apply_odcr_eligibility(rows)[0]
 
@@ -268,13 +285,14 @@ class VmQueryTests(unittest.TestCase):
         self.assertEqual("Unsupported", result["odcrSupportabilityStatus"])
 
     def test_unknown_sku_lookup_sets_explicit_unknown_status(self):
-        rows = [{
+        rows = [native_vm(**{
             "id": "/vm/1", "vmSize": "Standard_D2s_v5", "reservationStatus": "Not associated",
             "azureSpot": False, "isOnDedicatedHost": False, "hasAvailabilitySet": False,
             "hasProximityPlacementGroup": False, "hasUltraDiskStorageAttached": False,
             "hasLegacyVMNVATag": False, "capacityReservationSupported": None,
             "capacityReservationSupportReason": "No regional SKU record was found.",
-        }]
+            "_skuRecord": None, "_skuLookupReason": "No regional SKU record was found.",
+        })]
 
         result = apply_odcr_eligibility(rows)[0]
 
@@ -284,8 +302,9 @@ class VmQueryTests(unittest.TestCase):
         self.assertEqual(["No regional SKU record was found."], result["odcrUnknownReasons"])
         self.assertEqual("Unknown", result["odcrSupportabilityStatus"])
 
-    def test_vm_list_projection_keeps_only_non_passing_requirement_results(self):
+    def test_vm_list_projection_keeps_all_explicit_requirement_results(self):
         row = {
+            "resourceType": "microsoft.compute/virtualmachines",
             "logicalZone": "1", "physicalZone": "2", "deploymentType": "Zone 1",
             "isVmssFlexible": False,
             "capacityReservationGroupId": "/capacityReservationGroups/group",
@@ -321,6 +340,12 @@ class VmQueryTests(unittest.TestCase):
             "odcrUnsupportedReasons": ["No availability set"],
             "odcrUnknownReasons": ["Compute SKU catalog lookup failed: unavailable"],
         }
+        by_key = {value["key"]: value for value in row["odcrRequirements"]}
+        row["odcrRequirements"] = [
+            by_key.get(definition["key"], {"key": definition["key"], "status": "Passed"})
+            for definition in vm_list_metadata()["odcrRequirements"]["definitions"]
+        ]
+        row["odcrSupportabilityStatus"] = "Unsupported"
 
         result = project_vm_list_row(row)
 
@@ -340,6 +365,9 @@ class VmQueryTests(unittest.TestCase):
             "logicalZone", "physicalZone", "isVmssFlexible",
         ):
             self.assertNotIn(field, result)
+        self.assertEqual(9, len(result["odcrRequirements"]))
+        self.assertEqual("Passed", result["odcrRequirements"][0]["status"])
+        self.assertEqual("Azure Spot: No", result["odcrRequirements"][0]["observedValue"])
         self.assertEqual(
             [
                 {
@@ -354,17 +382,18 @@ class VmQueryTests(unittest.TestCase):
                     "observedValue": "Standard_D2s_v5 in eastus: Unknown",
                 },
             ],
-            result["odcrRequirements"],
+            [value for value in result["odcrRequirements"] if value["status"] != "Passed"],
         )
 
     def test_regionally_unsupported_sku_is_a_hard_failure(self):
-        rows = [{
+        rows = [native_vm(**{
             "id": "/vm/1", "vmSize": "Standard_D16lds_v5", "location": "qatarcentral",
             "reservationStatus": "Not associated", "azureSpot": False,
             "isOnDedicatedHost": False, "hasAvailabilitySet": False,
             "hasProximityPlacementGroup": False, "hasUltraDiskStorageAttached": False,
             "hasLegacyVMNVATag": False, "capacityReservationSupported": False,
-        }]
+            "_skuRecord": {"supportedCapacityReservationTypes": "DeferredSpot"},
+        })]
 
         result = apply_odcr_eligibility(rows)[0]
         requirement = next(item for item in result["odcrRequirements"] if item["key"] == "vmSkuSupport")
@@ -374,13 +403,13 @@ class VmQueryTests(unittest.TestCase):
         self.assertEqual(["VM SKU supports ODCR"], result["odcrUnsupportedReasons"])
 
     def test_odcr_failure_preserves_associated_and_allocated_lifecycle(self):
-        base = {
+        base = native_vm(**{
             "id": "/vm/1", "vmSize": "Standard_D2s_v5", "azureSpot": False,
             "isOnDedicatedHost": False, "hasAvailabilitySet": False,
             "hasProximityPlacementGroup": False, "hasUltraDiskStorageAttached": False,
             "hasLegacyVMNVATag": True, "capacityReservationSupported": True,
             "matchingCapacityReservationName": "reservation",
-        }
+        })
         rows = [
             {**base, "reservationStatus": "Allocated, within capacity", "isCapacityReservationAllocated": True},
             {**base, "reservationStatus": "Associated, capacity available", "isCapacityReservationAllocated": False},

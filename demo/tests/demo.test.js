@@ -53,8 +53,8 @@ test("coherent fixtures feed the actual Coverage and Usage report models", async
   assert.equal(coverage.count, 54);
   assert.deepEqual(usage.counts, { capacityReservationGroups: 6, capacityReservations: 24 });
   assert.equal(coverage.value.filter((row) => row.odcrCoverage?.decision === "required").length, 23);
-  assert.equal(coverage.value.filter((row) => row.odcrSupportabilityStatus === "Unsupported").length, 6);
-  assert.equal(coverage.value.filter((row) => row.odcrSupportabilityStatus === "Unknown").length, 6);
+  assert.equal(coverage.value.filter((row) => row.odcrSupportabilityStatus === "Unsupported").length, 10);
+  assert.equal(coverage.value.filter((row) => row.odcrSupportabilityStatus === "Unknown").length, 10);
   assert.equal(usage.metadata.usage.coverageEnd, "2026-12-02");
   assert.equal(usage.metadata.usage.dates.length, 30);
   assert.equal(coverage.value[0].odcrCoverage.updatedAt, "2026-12-01T12:00:00.000Z");
@@ -67,8 +67,8 @@ test("coherent fixtures feed the actual Coverage and Usage report models", async
   assert.equal(view.marking.total.markedReferenceCount, 37);
   assert.equal(view.coverage.total.evaluatedReferenceCount, 42);
   assert.equal(view.coverage.total.notEvaluatedReferenceCount, 12);
-  assert.equal(view.prerequisites.total.evaluatedReferenceCount, 42);
-  assert.equal(view.prerequisites.total.notEvaluatedReferenceCount, 12);
+  assert.equal(view.prerequisites.total.evaluatedReferenceCount, 54);
+  assert.equal(view.prerequisites.total.notEvaluatedReferenceCount, 0);
   const models = vm.runInContext(`buildOdcrUsageModels(
     usage.capacityReservationGroups, usage.capacityReservations, usage.metadata
   )`, h.context);
@@ -99,11 +99,13 @@ test("mixed fixtures demonstrate aggregate types, zero scale, zones, warnings, a
     assert(rows.some((row) => row.typeDetails.desiredInstanceCount === 0));
     for (const row of rows) {
       for (const field of [
-        "reservationStatus", "odcrSupportabilityStatus", "odcrRequirements", "powerState",
+        "reservationStatus", "powerState",
         "reservationCapacity", "reservationAssociatedCount", "reservationAllocatedCount",
         "isCapacityReservationAllocated", "matchingCapacityReservationId", "matchingCapacityReservationName",
       ]) assert.equal(row[field], null, `${row.name}: ${field} must remain unevaluated.`);
     }
+    assert.deepEqual(new Set(rows.map((row) => row.odcrSupportabilityStatus)),
+      new Set(["Supported", "Unsupported", "Unknown"]));
     const zonal = rows.find((row) => row.location === "westeurope");
     assert.deepEqual(zonal.logicalZones, ["1", "2", "3"]);
     assert.deepEqual(zonal.physicalZones, ["2", "3", "1"]);
@@ -139,6 +141,78 @@ test("mixed fixtures demonstrate aggregate types, zero scale, zones, warnings, a
       assert(!Object.hasOwn(pool.typeDetails, "backingVmssName"));
     }
   }
+});
+
+test("schema-4 fixtures are exhaustive, applicable, ordered, and exercise every prerequisite status", () => {
+  const { coverage } = generateFixtures();
+  const keys = [
+    "regularPriority", "dedicatedHost", "availabilitySet", "proximityPlacementGroup",
+    "ultraDisk", "legacyVMNVA", "vmssPlacementModel", "vmSkuSupport", "hibernation",
+  ];
+  assert.equal(coverage.metadata.schemaVersion, 4);
+  assert.deepEqual(Object.keys(coverage.metadata.odcrRequirements), ["definitions"]);
+  const definitions = coverage.metadata.odcrRequirements.definitions;
+  assert.deepEqual(definitions.map((definition) => definition.key), keys);
+  for (const row of coverage.value) {
+    assert.deepEqual(row.odcrRequirements.map((result) => result.key), keys);
+    const applicable = row.odcrRequirements.filter((result, index) => {
+      const applies = definitions[index].applicableResourceTypes.includes(row.resourceType);
+      assert.equal(result.status === "Not applicable", !applies);
+      return applies;
+    });
+    assert.equal(applicable.length, row.resourceType.endsWith("/virtualmachines") ? 8 : 7);
+    const expected = applicable.some((result) => result.status === "Failed") ? "Unsupported"
+      : applicable.some((result) => result.status === "Unknown") ? "Unknown" : "Supported";
+    assert.equal(row.odcrSupportabilityStatus, expected);
+    if (expected === "Supported") {
+      assert(applicable.some((result) => result.status === "Passed" && result.reason?.includes("omitted")));
+    }
+  }
+});
+
+test("prerequisite report, issue and status filters and CSV share explicit results", async () => {
+  const h = harness();
+  for (const script of [
+    "js/shared/http.js", "js/shared/resources.js", "js/shared/tables.js",
+    "js/shared/business-context.js", "js/shared/report-model.js",
+    "js/features/coverage-report-model.js", "js/features/vm-coverage.js",
+  ]) h.load(path.join("web", script));
+  h.context.coverage = (await h.send("/api/odcr/coverage", {})).body;
+  const result = JSON.parse(vm.runInContext(`JSON.stringify((() => {
+    const feature = createVmCoverageFeature();
+    feature.scheduleCoverageReportCharts = () => {};
+    feature.vmMetadata = coverage.metadata;
+    feature.vms = coverage.value;
+    feature.syncVmBusinessContextFilters();
+    feature.seedVmFilterOptions(feature.vms);
+    feature.rebuildVmView();
+    const statuses = ["Supported", "Unsupported", "Unknown"].map((status) => {
+      feature.setCoverageFacet("prerequisites", "prerequisiteStatus", status);
+      let exported;
+      globalThis.downloadCsv = (_name, columns, rows) => exported = rows.map((row) =>
+        Object.fromEntries(columns.map(([key, value]) => [key, value(row)])));
+      feature.exportVmsCsv();
+      const ids = feature.filteredVms.map((row) => row.id);
+      const expected = coverage.value.filter((row) => row.odcrSupportabilityStatus === status).map((row) => row.id);
+      const csvStatuses = [...new Set(exported.map((row) => row["Prerequisite status"]))];
+      feature.clearCoverageReportSelections();
+      return { status, ids, expected, csvStatuses };
+    });
+    const issues = coverage.metadata.odcrRequirements.definitions.map(({ key }) => {
+      feature.setCoverageFacet("issues", "prerequisiteIssue", key);
+      const ids = feature.filteredVms.map((row) => row.id);
+      const expected = coverage.value.filter((row) => row.odcrRequirements.some((result) =>
+        result.key === key && ["Failed", "Unknown"].includes(result.status))).map((row) => row.id);
+      feature.clearCoverageReportSelections();
+      return { key, ids, expected };
+    });
+    return { statuses, issues };
+  })())`, h.context));
+  for (const check of result.statuses) {
+    assert.deepEqual(check.ids, check.expected, check.status);
+    assert.deepEqual(check.csvStatuses, [check.status]);
+  }
+  for (const check of result.issues) assert.deepEqual(check.ids, check.expected, check.key);
 });
 
 test("mixed-resource decisions persist on canonical VM, Uniform VMSS, and pool IDs", async () => {
@@ -426,6 +500,8 @@ test("Windows demo startup confirms occupied-port shutdown before building", { s
 
 test("packaged demo serves only static project-site files and rejects broken compositions", async (t) => {
   const output = buildDemo();
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, "demo", "fixtures.json"), "utf8")),
+    generateFixtures(), "The generated sanitized fixtures must match the current schema-4 generator.");
   assert(!fs.existsSync(path.join(output, "function_app.py")));
   assert(!fs.existsSync(path.join(output, "demo", "generate-fixtures.js")));
   const transportPath = path.join(output, "js", "shared", "transport.js");

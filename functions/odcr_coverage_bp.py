@@ -25,6 +25,7 @@ from services.subscription_context import enrich_rows_with_business_context
 from services.odcr_resource_inventory import (
     load_coverage_inventory, prepare_aggregate_rows, filter_aggregate_rows,
 )
+from services.odcr_prerequisites import required_sku_rows
 from services.odcr_coverage_decisions import parse_decision_change, subscription_id_from_resource_id
 from clients.resource_graph import get_subscription_inventory
 from services.odcr_coverage import (
@@ -292,8 +293,6 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
             "reservation_instance_views",
             lambda: enrich_vm_reservation_lifecycle(rows, token),
         )
-        rows = time_stage("compute_sku_lookup", lambda: compute_skus.pipeline.enrich_vm_rows(rows))
-        rows = time_stage("odcr_eligibility", lambda: apply_odcr_eligibility(rows))
         rows = time_stage(
             "reservation_status_filter",
             lambda: filter_vm_reservation_statuses(rows, reservation_statuses),
@@ -305,6 +304,11 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
             vmss_flexible=vmss_flexible, reservation_statuses=reservation_statuses,
         )
         rows.extend(aggregate_rows)
+        time_stage(
+            "compute_sku_lookup",
+            lambda: compute_skus.pipeline.enrich_vm_rows(required_sku_rows(rows)),
+        )
+        rows = time_stage("odcr_eligibility", lambda: apply_odcr_eligibility(rows))
         subscriptions = {row.get("subscriptionId") for row in rows if row.get("subscriptionId")}
         coverage_by_id = time_stage(
             "coverage_table_lookup",
@@ -320,6 +324,7 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
             "request_dimensions_enrichment",
             lambda: dimensions.enrich_rows(rows),
         )
+        response_rows = [project_vm_list_row(row) for row in rows]
     except Exception as exc:  # noqa: BLE001 — surfaced to the UI as an error
         logging.exception("VM list query failed (identity source=%s)", who.source)
         return func.HttpResponse(
@@ -328,7 +333,6 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
             mimetype="application/json",
         )
 
-    response_rows = [project_vm_list_row(row) for row in rows]
     response_metadata = vm_list_metadata()
     response_metadata.update(dimensions.metadata())
     body = time_stage(

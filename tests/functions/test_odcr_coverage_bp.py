@@ -62,7 +62,7 @@ class VmEndpointTests(unittest.TestCase):
     def _scope(self, subscriptions=("sub-a", "sub-b"), locations=()):
         return ResolvedAppScope(ConfiguredAppScope(MODE_ALL, (), locations), subscriptions)
 
-    def test_mixed_inventory_reconciles_before_filters_and_never_enriches_aggregates(self):
+    def test_mixed_inventory_reconciles_before_filters_and_only_vm_arm_enrichment(self):
         fixture = json.loads((Path(__file__).parents[1] / "fixtures" / "odcr-resource-inventory.json").read_text())
         vm_id = "/subscriptions/sub-a/resourcegroups/application/providers/microsoft.compute/virtualmachines/vm"
 
@@ -81,7 +81,9 @@ class VmEndpointTests(unittest.TestCase):
             return fixture["reservations"]
 
         def enrich_skus(rows):
-            self.assertTrue(all(row["id"] == vm_id for row in rows))
+            self.assertTrue(any(row["id"].endswith("/backing") for row in rows))
+            for row in rows:
+                row["_skuRecord"] = {"supportedCapacityReservationTypes": "Targeted"}
             return rows
 
         with (
@@ -89,10 +91,10 @@ class VmEndpointTests(unittest.TestCase):
                   return_value=SimpleNamespace(get_token=lambda: "caller-token", source="test")),
             patch("functions.odcr_coverage_bp.identity.for_backend_operation"),
             patch("functions.odcr_coverage_bp.resolve_app_scope", return_value=self._scope(("sub-a",))),
-            patch("services.odcr_resource_inventory.run_graph_query", side_effect=graph),
+            patch("services.odcr_resource_inventory.run_graph_query", side_effect=graph) as query_graph,
             patch("functions.odcr_coverage_bp.zone_mapping.pipeline.get_mappings",
                   return_value={("sub-a", "swedencentral"): fixture["zoneMapping"]}),
-            patch("functions.odcr_coverage_bp.compute_skus.pipeline.enrich_vm_rows", side_effect=enrich_skus),
+            patch("functions.odcr_coverage_bp.compute_skus.pipeline.enrich_vm_rows", side_effect=enrich_skus) as lookup,
             patch("services.odcr_coverage._fetch_reservation_instance_view") as fetch,
             patch("functions.odcr_coverage_bp.odcr_coverage_decisions.get_for_subscriptions", return_value={}),
         ):
@@ -106,8 +108,11 @@ class VmEndpointTests(unittest.TestCase):
         pool = next(row for row in body["value"] if row["resourceType"].endswith("/agentpools"))
         self.assertEqual("backing", pool["typeDetails"]["backingVmssCapacityReservationGroupName"])
         self.assertIsNone(pool["capacityReservationGroupId"])
-        self.assertIsNone(pool["odcrRequirements"])
+        self.assertEqual(9, len(pool["odcrRequirements"]))
+        self.assertEqual("Supported", pool["odcrSupportabilityStatus"])
         self.assertIsNone(pool["reservationAllocatedCount"])
+        self.assertEqual(8, query_graph.call_count)
+        self.assertEqual(2, lookup.call_count)
         fetch.assert_not_called()
 
     @staticmethod
@@ -240,18 +245,18 @@ class VmEndpointTests(unittest.TestCase):
         body = json.loads(response.get_body())
         self.assertEqual(1, body["count"])
         requirement_metadata = body["metadata"]["odcrRequirements"]
-        self.assertEqual("Passed", requirement_metadata["defaultStatus"])
-        self.assertEqual(8, len(requirement_metadata["definitions"]))
+        self.assertNotIn("defaultStatus", requirement_metadata)
+        self.assertEqual(9, len(requirement_metadata["definitions"]))
         self.assertEqual("/vm/1", body["value"][0]["id"])
         self.assertEqual("Not associated", body["value"][0]["reservationStatus"])
+        self.assertEqual(9, len(body["value"][0]["odcrRequirements"]))
         self.assertEqual(
-            [{"key": "vmssPlacementModel", "status": "Not applicable"}],
-            body["value"][0]["odcrRequirements"],
+            "Not applicable", body["value"][0]["odcrRequirements"][6]["status"],
         )
         self.assertNotIn("odcrUnsupportedRequirementCodes", body["value"][0])
         self.assertNotIn("odcrUnsupportedReasons", body["value"][0])
         self.assertNotIn("matchingCapacityReservationIds", body["value"][0])
-        self.assertEqual("Supported", body["value"][0]["odcrSupportabilityStatus"])
+        self.assertEqual("Unknown", body["value"][0]["odcrSupportabilityStatus"])
         self.assertNotIn("capacityReservationSupported", body["value"][0])
         self.assertIsNone(body["value"][0]["odcrCoverage"])
         query = self._vm_query(run_graph_query)
@@ -278,18 +283,21 @@ class VmEndpointTests(unittest.TestCase):
             "id": "/vm/1",
             "vmSize": "Standard_D2s_v5",
             "location": "eastus",
+            "_prerequisiteSourceUsable": True,
+            "_prerequisiteConfiguration": {},
+            "_prerequisiteKeys": [],
+            "_tagEvidenceUsable": True, "hasLegacyVMNVATag": False,
+            "_skuSourceUsable": True,
         }]
         run_graph_query.side_effect = lambda query, *_args, **_kwargs: (
             vm_rows if "'microsoft.compute/virtualmachines'" in query else []
         )
-        enrich_skus.side_effect = lambda rows: [
-            {
-                **row,
-                "capacityReservationSupported": None,
-                "capacityReservationSupportReason": "Compute SKU catalog lookup failed: unavailable",
-            }
-            for row in rows
-        ]
+        def lookup_error(rows):
+            for row in rows:
+                row["_skuRecord"] = None
+                row["_skuLookupReason"] = "Compute SKU catalog lookup failed: unavailable"
+            return rows
+        enrich_skus.side_effect = lookup_error
         request = SimpleNamespace(url="http://localhost/api/odcr/coverage")
 
         response = vm_list(request)
@@ -486,7 +494,7 @@ class VmEndpointTests(unittest.TestCase):
         body = json.loads(response.get_body())
         self.assertEqual(0, body["count"])
         self.assertEqual([], body["value"])
-        self.assertEqual("Passed", body["metadata"]["odcrRequirements"]["defaultStatus"])
+        self.assertNotIn("defaultStatus", body["metadata"]["odcrRequirements"])
         run_graph_query.assert_not_called()
         enrich.assert_not_called()
 

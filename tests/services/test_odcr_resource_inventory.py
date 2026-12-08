@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from services.odcr_coverage import project_vm_list_row
+from services.odcr_coverage import apply_odcr_eligibility, project_vm_list_row
+from services.odcr_prerequisites import required_sku_rows
 from services.odcr_resource_inventory import (
     POOL, VMSS, build_aks_pool_query, build_uniform_vmss_query,
     filter_aggregate_rows, load_coverage_inventory, prepare_aggregate_rows, reconcile_aggregate_resources,
@@ -27,6 +28,14 @@ def test_inventory_uses_explicit_uniform_mode_and_exact_profile_membership():
     assert "pool['count']" in query
     assert "pool['capacityReservationGroupID']" in query
     assert "aks-managed-poolName" in build_uniform_vmss_query()
+    model_query = build_uniform_vmss_query()
+    assert "vmSize = tostring(sku.name)" in model_query
+    assert "hardwareProfile" not in model_query
+    assert "bag_keys(tags)" in model_query
+    assert "'legacyvmnva'), -1) >= 0" in model_query
+    assert "gettype(tags) == 'dictionary' or isnull(tags)" in model_query
+    assert "modelConfiguration = properties" in model_query
+    assert "virtualmachinescalesets/virtualmachines" not in model_query
 
 
 def test_inventory_service_keeps_reservations_unscoped_and_reconciles_canonical_resources(inventory):
@@ -49,10 +58,64 @@ def test_inventory_service_keeps_reservations_unscoped_and_reconciles_canonical_
 
     with patch("services.odcr_resource_inventory.run_graph_query", side_effect=graph):
         vms, reservations, aggregates, _timings = load_coverage_inventory("vm query", "caller", ("sub-a",))
-    assert vms == [vm]
+    assert vms == [{**vm, "resourceType": "microsoft.compute/virtualmachines"}]
     assert reservations == inventory["reservations"]
     assert len(aggregates) == 2
     assert inventory["vmss"][0]["id"] not in {row["id"] for row in aggregates}
+
+
+@pytest.mark.parametrize("tagged", [False, True])
+def test_arg_integer_flags_are_normalized_without_coercing_native_configuration(inventory, tagged):
+    config = {"additionalCapabilities": {"ultraSSDEnabled": False, "hibernationEnabled": False}}
+    vm = {
+        "id": "/vm/sanitized", "vmSize": "Standard_Test", "location": "swedencentral",
+        "_prerequisiteConfiguration": config, "_prerequisiteKeys": list(config),
+        "_prerequisiteSourceUsable": 1, "_tagEvidenceUsable": 1,
+        "_skuSourceUsable": 1, "hasLegacyVMNVATag": int(tagged),
+    }
+    for row in [*inventory["vmss"], *inventory["pools"]]:
+        for field in ("_tagEvidenceUsable", "_skuSourceUsable", "hasLegacyVMNVATag"):
+            if field in row:
+                row[field] = int(row[field])
+    raw_rows = {
+        "vm query": [vm], build_uniform_vmss_query(): inventory["vmss"],
+        build_aks_pool_query(): inventory["pools"],
+    }
+    with patch(
+        "services.odcr_resource_inventory.run_graph_query",
+        side_effect=lambda query, *_args, **_kwargs: raw_rows.get(query, []),
+    ) as graph:
+        vms, _, aggregates, _ = load_coverage_inventory("vm query", "caller", ("sub-a",))
+    rows = [*vms, *aggregates]
+    for source in required_sku_rows(rows):
+        source["_skuRecord"] = {"supportedCapacityReservationTypes": "Targeted"}
+        assert source["_skuSourceUsable"] is True
+    apply_odcr_eligibility(rows)
+    assert [row["odcrSupportabilityStatus"] for row in rows] == [
+        "Unsupported" if tagged else "Supported", "Supported", "Supported",
+    ]
+    assert vms[0]["hasLegacyVMNVATag"] is tagged
+    assert config["additionalCapabilities"]["ultraSSDEnabled"] is False
+    assert graph.call_count == 4
+    config["additionalCapabilities"]["hibernationEnabled"] = 0
+    apply_odcr_eligibility(vms)
+    assert vms[0]["odcrRequirements"][-1]["status"] == "Unknown"
+    vms[0]["hasLegacyVMNVATag"] = True
+    apply_odcr_eligibility(vms)
+    assert vms[0]["odcrRequirements"][5]["status"] == "Failed"
+
+
+@pytest.mark.parametrize("value", [None, "true", 2, 1.0, -1])
+def test_invalid_arg_guard_flags_never_become_usable_evidence(value):
+    raw_vm = {"id": "/vm/sanitized", "_prerequisiteSourceUsable": value}
+    with patch(
+        "services.odcr_resource_inventory.run_graph_query",
+        side_effect=lambda query, *_args, **_kwargs: [raw_vm] if query == "vm query" else [],
+    ):
+        vms, _, _, _ = load_coverage_inventory("vm query", "caller", ("sub",))
+    apply_odcr_eligibility(vms)
+    assert vms[0]["odcrRequirements"][0]["status"] == "Unknown"
+    assert type(vms[0]["_prerequisiteSourceUsable"]) is type(value)
 
 
 def test_zero_scale_deduplication_zones_and_minimal_projection(inventory):
@@ -138,3 +201,10 @@ def test_every_ownership_component_must_match(inventory, field, value):
     model = {**inventory["vmss"][0], field: value}
     rows = reconcile_aggregate_resources([model], inventory["pools"])
     assert len(rows) == 2
+
+
+@pytest.mark.parametrize("error", ["query failed", "truncated without continuation"])
+def test_inventory_query_failures_never_become_empty_success(error):
+    with patch("services.odcr_resource_inventory.run_graph_query", side_effect=RuntimeError(error)):
+        with pytest.raises(RuntimeError, match=error):
+            load_coverage_inventory("vm query", "caller", ("sub",))

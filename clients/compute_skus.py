@@ -43,7 +43,16 @@ def fetch_catalog_pages(subscription_id: str, token: str) -> dict:
             return {"status": "error", "statusCode": exc.code, "error": azure_error_detail(exc.read())}
         except (urllib.error.URLError, TimeoutError, http.client.IncompleteRead) as exc:
             return {"status": "transient", "retryAfter": 5, "error": str(exc)}
-        items.extend(payload.get("value") or [])
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("value"), list)
+            or any(not isinstance(item, dict) for item in payload["value"])
+        ):
+            return {"status": "error", "error": "Compute SKU response has a missing or malformed value collection."}
+        next_link = payload.get("nextLink")
+        if next_link is not None and (not isinstance(next_link, str) or not next_link.strip()):
+            return {"status": "error", "error": "Compute SKU response has a malformed nextLink."}
+        items.extend(payload["value"])
         pages += 1
-        url = payload.get("nextLink")
+        url = next_link
     return {"status": "ok", "items": items, "records": len(items), "pages": pages}

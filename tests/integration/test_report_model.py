@@ -24,31 +24,179 @@ class ReportModelTests(unittest.TestCase):
 const fs = require("fs");
 const vm = require("vm");
 {script_loaders}
+const testMetadata = require(require("path").join(process.cwd(), "demo", "generate-fixtures.js"))
+  .generateFixtures().coverage.metadata;
+function testPrerequisites(status, overrides = {{}}) {{
+  const resourceType = "microsoft.compute/virtualmachines";
+  const odcrRequirements = testMetadata.odcrRequirements.definitions.map((definition) => ({{
+    key: definition.key,
+    status: definition.applicableResourceTypes.includes(resourceType) ? "Passed" : "Not applicable",
+    ...overrides[definition.key],
+  }}));
+  if (status !== "Supported" && !Object.keys(overrides).length) {{
+    odcrRequirements[0].status = status === "Unsupported" ? "Failed" : "Unknown";
+  }}
+  return {{ resourceType, odcrSupportabilityStatus: status, odcrRequirements }};
+}}
 {scenario}
 """
         result = subprocess.run(
             ["node", "-e", script],
-            check=True,
+            check=False,
             capture_output=True,
             text=True,
         )
+        self.assertEqual(0, result.returncode, result.stderr)
         return json.loads(result.stdout)
+
+    def test_explicit_prerequisite_contract_rejects_defects_in_every_consumer(self):
+        result = self.run_model_scenario("""
+const assert = require("node:assert/strict");
+const valid = testPrerequisites("Supported");
+const defects = [
+  (row) => row.odcrRequirements.pop(),
+  (row) => row.odcrRequirements.splice(0),
+  (row) => row.odcrRequirements.push({ key: "extra", status: "Passed" }),
+  (row) => row.odcrRequirements[1].key = row.odcrRequirements[0].key,
+  (row) => row.odcrRequirements[1].key = "unexpected",
+  (row) => row.odcrRequirements[0].status = "To be implemented",
+  (row) => row.odcrRequirements[0].status = "Not applicable",
+  (row) => row.odcrRequirements[6].status = "Passed",
+  (row) => row.odcrRequirements.reverse(),
+  (row) => row.odcrRequirements = null,
+  (row) => row.odcrSupportabilityStatus = null,
+  (row) => row.odcrSupportabilityStatus = "Unsupported",
+  (row) => delete row.odcrRequirements,
+  (row) => row.resourceType = "unexpected",
+  (row) => delete row.resourceType,
+  (_row, metadata) => delete metadata.odcrRequirements.definitions[0].applicableResourceTypes,
+  (_row, metadata) => metadata.odcrRequirements.definitions[2].applicableResourceTypes.push(
+    "microsoft.compute/virtualmachinescalesets"),
+  (_row, metadata) => metadata.odcrRequirements.definitions[1].applicableResourceTypes[1] =
+    "microsoft.compute/virtualmachines",
+  (_row, metadata) => metadata.odcrRequirements.defaultStatus = "Passed",
+  (_row, metadata) => metadata.odcrRequirements.defaultStatusByResourceType = {},
+];
+let assertions = 0;
+for (const mutate of defects) {
+  const row = structuredClone(valid);
+  const metadata = structuredClone(testMetadata);
+  mutate(row, metadata);
+  const feature = createVmCoverageFeature();
+  feature.vmMetadata = metadata;
+  feature.filteredVms = [row];
+  const match = createCoverageReportFacetMatchers({ groupDescriptor: () => ({}), metadata });
+  for (const consume of [
+    () => coverageReportPrerequisites(row, metadata),
+    () => buildCoverageReportViewModel({ referenceRows: [row], metadata, groupBy: "none" }),
+    () => match.prerequisiteStatus(row, "Supported"),
+    () => match.prerequisiteIssue(row, "regularPriority"),
+    () => feature.openOdcrDetails(row),
+    () => feature.exportVmsCsv(),
+  ]) {
+    assert.throws(consume, /ODCR prerequisite contract error/);
+    assertions++;
+  }
+}
+const unevaluated = { resourceType: COVERAGE_PREREQUISITE_RESOURCE_TYPES[0],
+  odcrRequirements: null, odcrSupportabilityStatus: null };
+assert.deepEqual(coverageReportPrerequisites(unevaluated, null), { status: null, requirements: null });
+console.log(JSON.stringify({ defects: defects.length, assertions }));
+""", scripts=["js/shared/http.js", "js/features/coverage-report-model.js", "js/features/vm-coverage.js"])
+        self.assertEqual(20, result["defects"])
+        self.assertEqual(120, result["assertions"])
+
+    def test_prerequisite_drawers_hide_not_applicable_and_preserve_assumed_passes(self):
+        result = self.run_model_scenario("""
+const fixture = require(require("path").join(process.cwd(), "demo", "generate-fixtures.js")).generateFixtures();
+const feature = createVmCoverageFeature();
+feature.vmMetadata = fixture.coverage.metadata;
+const before = JSON.stringify(fixture);
+const checks = [];
+for (const type of COVERAGE_RESOURCE_TYPES) {
+  for (const status of ["Supported", "Unsupported", "Unknown"]) {
+    const row = fixture.coverage.value.find((row) =>
+      row.resourceType === type.value && row.odcrSupportabilityStatus === status);
+    feature.openOdcrDetails(row);
+    const groups = feature.odcrRequirementGroups();
+    const passed = groups.find((group) => group.key === "passed");
+    const assumed = passed.items.find((item) => item.reason && item.status === "Passed");
+    checks.push({
+      type: type.value, status, clickable: feature.hasOdcrDetails(row),
+      open: feature.odcrGroupOpen, labels: groups.map((group) => group.label),
+      count: groups.flatMap((group) => group.items).length,
+      notApplicable: groups.flatMap((group) => group.items).some((item) => item.status === "Not applicable"),
+      green: passed.items.every((item) => feature.odcrRequirementClass(item.status) === "ok"),
+      assumedVisible: assumed ? feature.showOdcrRequirementReason(assumed) : false,
+    });
+    feature.closeOdcrDetails();
+  }
+}
+const nullRow = { resourceType: COVERAGE_PREREQUISITE_RESOURCE_TYPES[0],
+  odcrRequirements: null, odcrSupportabilityStatus: null };
+console.log(JSON.stringify({ checks, nullClickable: feature.hasOdcrDetails(nullRow),
+  unchanged: before === JSON.stringify(fixture) }));
+""", scripts=["js/shared/http.js", "js/features/coverage-report-model.js", "js/features/vm-coverage.js"])
+        self.assertTrue(result["unchanged"])
+        self.assertFalse(result["nullClickable"])
+        for check in result["checks"]:
+            with self.subTest(resource_type=check["type"], status=check["status"]):
+                count = 8 if check["type"].endswith("/virtualmachines") else 7
+                self.assertEqual(count, check["count"])
+                self.assertTrue(check["clickable"])
+                self.assertFalse(check["notApplicable"])
+                self.assertTrue(check["green"])
+                opened = {"Supported": "passed", "Unsupported": "failed", "Unknown": "unknown"}[check["status"]]
+                self.assertTrue(check["open"][opened])
+                self.assertEqual(1, sum(check["open"].values()))
+                if check["status"] == "Supported":
+                    self.assertEqual(f"Passed ({count}/{count})", check["labels"][0])
+                    self.assertTrue(check["assumedVisible"])
+
+    def test_prerequisite_contract_failure_uses_load_error_path_without_stale_success(self):
+        result = self.run_model_scenario("""
+(async () => {
+  const feature = createVmCoverageFeature();
+  feature.globalScopeRequest = () => ({});
+  feature.filteredVms = [testPrerequisites("Supported")];
+  feature.paginatedVms = feature.filteredVms;
+  feature.coverageReportView = { previous: true };
+  feature.vmsLoaded = true;
+  const errors = [];
+  feature.notify = (message) => errors.push(message);
+  global.requestJson = async () => ({ metadata: testMetadata, value: [
+    { ...testPrerequisites("Supported"), odcrRequirements: [] },
+  ] });
+  await feature.loadVms();
+  console.log(JSON.stringify({ errors, vms: feature.vms, table: feature.filteredVms,
+    page: feature.paginatedVms, report: feature.coverageReportView,
+    loaded: feature.vmsLoaded, loading: feature.vmsLoading }));
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""", scripts=["js/shared/http.js", "js/features/coverage-report-model.js", "js/features/vm-coverage.js"])
+        self.assertIn("Failed to load resources: ODCR prerequisite contract error", result["errors"][0])
+        self.assertEqual([], result["vms"])
+        self.assertEqual([], result["table"])
+        self.assertEqual([], result["page"])
+        self.assertIsNone(result["report"])
+        self.assertFalse(result["loaded"])
+        self.assertFalse(result["loading"])
 
     def test_coverage_null_domains_remain_independent_and_denominators_are_evaluated(self):
         result = self.run_model_scenario("""
 const rows = [
-  { id: 1, reservationStatus: "Not associated", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
-  { id: 2, reservationStatus: null, odcrSupportabilityStatus: null, odcrRequirements: null },
-  { id: 3, reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: null, odcrRequirements: null },
-  { id: 4, reservationStatus: null, odcrSupportabilityStatus: "Unsupported",
-    odcrRequirements: [{ key: "size", status: "Failed" }] },
+  { id: 1, reservationStatus: "Not associated", ...testPrerequisites("Supported") },
+  { id: 2, resourceType: "microsoft.compute/virtualmachinescalesets",
+    reservationStatus: null, odcrSupportabilityStatus: null, odcrRequirements: null },
+  { id: 3, resourceType: "microsoft.compute/virtualmachines",
+    reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: null, odcrRequirements: null },
+  { id: 4, reservationStatus: null, ...testPrerequisites("Unsupported") },
 ];
-const metadata = { odcrRequirements: { defaultStatus: "Passed", definitions: [{ key: "size" }] } };
+const metadata = testMetadata;
 const view = buildCoverageReportViewModel({ referenceRows: rows, metadata, groupBy: "none" });
 const match = createCoverageReportFacetMatchers({ groupDescriptor: () => ({}), metadata });
 console.log(JSON.stringify({
   association: rows.map(coverageReportAssociation),
-  requirements: rows.map((row) => coverageReportRequirementStatus(row, "size", metadata)),
+  requirements: rows.map((row) => coverageReportRequirementStatus(row, "regularPriority", metadata)),
   coverage: view.coverage.total, prerequisites: view.prerequisites.total,
   details: view.coverageDetails.rows, issues: view.prerequisiteIssues.rows,
   notAssociated: rows.filter((row) => match.association(row, "not_associated")).map((row) => row.id),
@@ -79,11 +227,12 @@ console.log(JSON.stringify({
 const echarts = require(require("path").join(process.cwd(), "web", "echarts.min.js"));
 const ODCR_CHART_PALETTE = ["#3fb950", "#8b949e"];
 const rows = [
-  { reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported",
-    odcrRequirements: [], odcrCoverage: { decision: "required", priority: "high" } },
-  { reservationStatus: "Not associated", odcrSupportabilityStatus: "Unsupported",
-    odcrRequirements: [], odcrCoverage: { decision: "not_required" } },
-  { reservationStatus: null, odcrSupportabilityStatus: null, odcrRequirements: null },
+  { reservationStatus: "Allocated, within capacity", ...testPrerequisites("Supported"),
+    odcrCoverage: { decision: "required", priority: "high" } },
+  { reservationStatus: "Not associated", ...testPrerequisites("Unsupported"),
+    odcrCoverage: { decision: "not_required" } },
+  { resourceType: "microsoft.compute/virtualmachinescalesets",
+    reservationStatus: null, odcrSupportabilityStatus: null, odcrRequirements: null },
 ];
 const feature = createVmCoverageChartsFeature();
 feature.odcrTab = "coverage";
@@ -97,7 +246,7 @@ const checks = [];
 for (const mode of ["none", "subscription"]) {
   feature.coverageReportGroupBy = mode;
   feature.coverageReportView = buildCoverageReportViewModel({
-    referenceRows: rows, groupBy: mode,
+    referenceRows: rows, groupBy: mode, metadata: testMetadata,
     groupDescriptor: () => ({ key: "s", label: "Subscription", missing: false }),
   });
   for (const [name, facet, key] of [
@@ -163,19 +312,20 @@ console.log(JSON.stringify(warnings));
 const feature = Object.assign(createVmCoverageFeature(), createCoverageEditorFeature());
 feature.scheduleCoverageReportCharts = () => {};
 feature.notify = () => {};
-feature.vmMetadata = { businessContext: { fields: {} }, odcrRequirements: { definitions: [] } };
+feature.vmMetadata = { ...testMetadata, businessContext: { fields: {} } };
 const base = { subscriptionId: "s", resourceGroup: "rg", location: "region", vmSize: "size",
   logicalZones: ["1", "3"], physicalZones: ["az3", "az1"], odcrCoverage: null };
 feature.vms = [
   { ...base, id: "vm", name: "vm", resourceType: COVERAGE_RESOURCE_TYPES[0].value,
-    typeDetails: { isVmssFlexible: false }, reservationStatus: "Not associated", odcrRequirements: [],
-    odcrSupportabilityStatus: "Supported", matchingCapacityReservationId: "/cr/id",
+    typeDetails: { isVmssFlexible: false }, reservationStatus: "Not associated",
+    ...testPrerequisites("Supported"), matchingCapacityReservationId: "/cr/id",
     matchingCapacityReservationName: "VM reservation" },
   { ...base, id: "vmss", name: "scale-set", resourceType: COVERAGE_RESOURCE_TYPES[1].value,
-    typeDetails: { desiredInstanceCount: 0 }, reservationStatus: null, odcrRequirements: null },
+    typeDetails: { desiredInstanceCount: 0 }, reservationStatus: null, odcrRequirements: null,
+    odcrSupportabilityStatus: null },
   { ...base, id: "pool", name: "system", resourceType: COVERAGE_RESOURCE_TYPES[2].value,
     typeDetails: { clusterName: "cluster", desiredInstanceCount: 0 }, reservationStatus: null,
-    odcrRequirements: null },
+    odcrRequirements: null, odcrSupportabilityStatus: null },
 ];
 feature.seedVmFilterOptions(feature.vms);
 feature.rebuildVmView();
@@ -1534,25 +1684,24 @@ console.log(JSON.stringify({
         self.assertEqual([1, 2], result["clearedFocus"])
         self.assertEqual([1, 2, 3], result["sourceUnchanged"])
 
-    def test_odcr_association_and_sparse_prerequisite_aggregation(self):
+    def test_odcr_association_and_explicit_prerequisite_aggregation(self):
         result = self.run_model_scenario("""
-const metadata = { odcrRequirements: { defaultStatus: "Passed", definitions: [
-  { key: "sku", label: "SKU support" },
-  { key: "host", label: "No host" },
-  { key: "unused", label: "Always passed" },
-] } };
+const metadata = testMetadata;
 const rows = [
   { id: 1, subscriptionId: "A", odcrCoverage: { decision: "required", priority: "high" },
-    reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
+    reservationStatus: "Allocated, within capacity", ...testPrerequisites("Supported") },
   { id: 2, subscriptionId: "A", odcrCoverage: { decision: "not_required" },
-    reservationStatus: "Not associated", odcrSupportabilityStatus: "Unsupported",
-    odcrRequirements: [{ key: "sku", status: "Failed" }, { key: "host", status: "Unknown" }] },
+    reservationStatus: "Not associated", ...testPrerequisites("Unsupported", {
+      vmSkuSupport: { status: "Failed" }, dedicatedHost: { status: "Unknown" },
+    }) },
   { id: 3, subscriptionId: "B", odcrCoverage: null,
-    reservationStatus: "Not associated", odcrSupportabilityStatus: "Unknown",
-    odcrRequirements: [{ key: "sku", status: "Unknown" }] },
+    reservationStatus: "Not associated", ...testPrerequisites("Unknown", {
+      vmSkuSupport: { status: "Unknown" },
+    }) },
   { id: 4, subscriptionId: "B", odcrCoverage: { decision: "required", priority: "low" },
-    reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Unsupported",
-    odcrRequirements: [{ key: "sku", status: "Failed" }] },
+    reservationStatus: "Allocated, within capacity", ...testPrerequisites("Unsupported", {
+      vmSkuSupport: { status: "Failed" },
+    }) },
 ];
 const view = buildCoverageReportViewModel({
   referenceRows: rows,
@@ -1591,27 +1740,28 @@ console.log(JSON.stringify({
             sorted(row["unsupportedOrUnknownCount"] for row in result["prerequisiteRows"]),
         )
         self.assertEqual(
-          [("sku", 3), ("host", 1)],
+          [("vmSkuSupport", 3), ("dedicatedHost", 1)],
             [
             (row["key"], row["referenceCount"])
                 for row in result["issues"]
             ],
         )
-        self.assertNotIn("unused", [row["key"] for row in result["issues"]])
+        self.assertNotIn("hibernation", [row["key"] for row in result["issues"]])
 
     def test_coverage_tiles_use_independent_cross_filtered_populations(self):
         result = self.run_model_scenario("""
 const rows = [
   { id: 1, odcrCoverage: { decision: "required", priority: "high" },
-    reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
+    reservationStatus: "Allocated, within capacity", ...testPrerequisites("Supported") },
   { id: 2, odcrCoverage: { decision: "required", priority: "medium" },
-    reservationStatus: "Not associated", odcrSupportabilityStatus: "Unsupported", odcrRequirements: [] },
+    reservationStatus: "Not associated", ...testPrerequisites("Unsupported") },
   { id: 3, odcrCoverage: null,
-    reservationStatus: "Not associated", odcrSupportabilityStatus: "Unknown", odcrRequirements: [] },
+    reservationStatus: "Not associated", ...testPrerequisites("Unknown") },
 ];
 const view = buildCoverageReportViewModel({
   referenceRows: rows,
   focusRows: [rows[0]],
+  metadata: testMetadata,
   visualPopulations: {
     marking: rows.slice(0, 2),
     coverage: rows,
@@ -1682,10 +1832,11 @@ console.log(JSON.stringify({ percent, review, label, unassociationPercent }));
         result = self.run_model_scenario("""
 const feature = createVmCoverageFeature();
 feature.coverageReportGroupBy = "location";
+feature.vmMetadata = testMetadata;
 feature.vmReportBaseRows = [
-  { id: 1, location: "A", odcrCoverage: null, reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
-  { id: 2, location: "A", odcrCoverage: null, reservationStatus: "Not associated", odcrSupportabilityStatus: "Unsupported", odcrRequirements: [] },
-  { id: 3, location: "B", odcrCoverage: null, reservationStatus: "Not associated", odcrSupportabilityStatus: "Unsupported", odcrRequirements: [] },
+  { id: 1, location: "A", odcrCoverage: null, reservationStatus: "Allocated, within capacity", ...testPrerequisites("Supported") },
+  { id: 2, location: "A", odcrCoverage: null, reservationStatus: "Not associated", ...testPrerequisites("Unsupported") },
+  { id: 3, location: "B", odcrCoverage: null, reservationStatus: "Not associated", ...testPrerequisites("Unsupported") },
 ];
 feature.rebuildVmView = function() { this.syncCoverageReportModel(); };
 feature.syncCoverageReportModel();
@@ -1753,12 +1904,13 @@ console.log(JSON.stringify({ afterLocation, afterPrerequisite, afterControlRemov
         result = self.run_model_scenario("""
 const feature = createVmCoverageFeature();
 feature.coverageReportGroupBy = "none";
+feature.vmMetadata = testMetadata;
 feature.vmReportBaseRows = [
-  { id: 1, odcrCoverage: { decision: "required", priority: "high" }, reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
-  { id: 2, odcrCoverage: { decision: "required", priority: "low" }, reservationStatus: "Not associated", odcrSupportabilityStatus: "Unsupported", odcrRequirements: [] },
-  { id: 3, odcrCoverage: null, reservationStatus: "Not associated", odcrSupportabilityStatus: "Unknown", odcrRequirements: [] },
-  { id: 4, odcrCoverage: { decision: "not_required" }, reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
-  { id: 5, odcrCoverage: { decision: "required", priority: "unexpected" }, reservationStatus: "Not associated", odcrSupportabilityStatus: "Unknown", odcrRequirements: [] },
+  { id: 1, odcrCoverage: { decision: "required", priority: "high" }, reservationStatus: "Allocated, within capacity", ...testPrerequisites("Supported") },
+  { id: 2, odcrCoverage: { decision: "required", priority: "low" }, reservationStatus: "Not associated", ...testPrerequisites("Unsupported") },
+  { id: 3, odcrCoverage: null, reservationStatus: "Not associated", ...testPrerequisites("Unknown") },
+  { id: 4, odcrCoverage: { decision: "not_required" }, reservationStatus: "Allocated, within capacity", ...testPrerequisites("Supported") },
+  { id: 5, odcrCoverage: { decision: "required", priority: "unexpected" }, reservationStatus: "Not associated", ...testPrerequisites("Unknown") },
 ];
 feature.rebuildVmView = function() { this.syncCoverageReportModel(); };
 feature.syncCoverageReportModel();
@@ -1796,11 +1948,12 @@ console.log(JSON.stringify({ initial, selected }));
         result = self.run_model_scenario("""
 const feature = createVmCoverageFeature();
 feature.coverageReportGroupBy = "none";
+feature.vmMetadata = testMetadata;
 feature.vmReportBaseRows = [
-  { id: 1, odcrCoverage: { decision: "required", priority: "high" }, reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
-  { id: 2, odcrCoverage: { decision: "required", priority: "low" }, reservationStatus: "Not associated", odcrSupportabilityStatus: "Unsupported", odcrRequirements: [] },
-  { id: 3, odcrCoverage: null, reservationStatus: "Not associated", odcrSupportabilityStatus: "Unknown", odcrRequirements: [] },
-  { id: 4, odcrCoverage: { decision: "not_required" }, reservationStatus: "Allocated, within capacity", odcrSupportabilityStatus: "Supported", odcrRequirements: [] },
+  { id: 1, odcrCoverage: { decision: "required", priority: "high" }, reservationStatus: "Allocated, within capacity", ...testPrerequisites("Supported") },
+  { id: 2, odcrCoverage: { decision: "required", priority: "low" }, reservationStatus: "Not associated", ...testPrerequisites("Unsupported") },
+  { id: 3, odcrCoverage: null, reservationStatus: "Not associated", ...testPrerequisites("Unknown") },
+  { id: 4, odcrCoverage: { decision: "not_required" }, reservationStatus: "Allocated, within capacity", ...testPrerequisites("Supported") },
 ];
 feature.rebuildVmView = function() { this.syncCoverageReportModel(); };
 feature.syncCoverageReportModel();

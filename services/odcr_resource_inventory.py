@@ -31,8 +31,11 @@ def build_uniform_vmss_query() -> str:
 | where properties.orchestrationMode =~ 'Uniform'
 | project id = tolower(id), resourceType = tolower(type), name, subscriptionId,
     resourceGroup, location, logicalZones = zones, vmSize = tostring(sku.name),
+    _skuSourceUsable = gettype(sku) == 'dictionary' and gettype(sku.name) == 'string',
     desiredInstanceCount = toint(sku.capacity),
     poolName = tostring(tags['aks-managed-poolName']),
+    _tagEvidenceUsable = gettype(tags) == 'dictionary' or isnull(tags),
+    hasLegacyVMNVATag = coalesce(array_index_of(parse_json(tolower(tostring(bag_keys(tags)))), 'legacyvmnva'), -1) >= 0,
     capacityReservationGroupId = tostring(properties.virtualMachineProfile.capacityReservation.capacityReservationGroup.id),
     modelConfiguration = properties""" + _SUBSCRIPTION_NAMES
 
@@ -47,6 +50,7 @@ def build_aks_pool_query() -> str:
     nodeResourceGroup = tostring(properties.nodeResourceGroup),
     name = tostring(pool['name']), logicalZones = pool['availabilityZones'],
     vmSize = tostring(pool['vmSize']), desiredInstanceCount = toint(pool['count']),
+    _skuSourceUsable = gettype(pool) == 'dictionary' and gettype(pool['vmSize']) == 'string',
     capacityReservationGroupId = tostring(pool['capacityReservationGroupID']),
     poolConfiguration = pool""" + _SUBSCRIPTION_NAMES
 
@@ -59,6 +63,15 @@ def load_coverage_inventory(
     def query(graph_query: str, subscriptions: tuple[str, ...] | None = None):
         query_started_at = time.perf_counter()
         rows = run_graph_query(graph_query, token, subscription_ids=subscriptions)
+        # ARG objectArray encodes projected booleans as 0/1, unlike nested native booleans.
+        for row in rows:
+            for field in (
+                "_prerequisiteSourceUsable", "_tagEvidenceUsable",
+                "_skuSourceUsable", "hasLegacyVMNVATag",
+            ):
+                value = row.get(field)
+                if type(value) is int and value in (0, 1):
+                    row[field] = bool(value)
         return rows, time.perf_counter() - query_started_at
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
@@ -71,7 +84,9 @@ def load_coverage_inventory(
         vmss_rows, vmss_time = vmss_future.result()
         pool_rows, pool_time = pool_future.result()
 
-    vm_rows = list({str(row["id"]).lower(): row for row in vm_rows}.values())
+    vm_rows = list({
+        str(row["id"]).lower(): {**row, "resourceType": VM} for row in vm_rows
+    }.values())
     aggregate_rows = reconcile_aggregate_resources(vmss_rows, pool_rows)
     return vm_rows, reservation_rows, aggregate_rows, {
         "vm_resource_graph": vm_time,
@@ -113,11 +128,24 @@ def reconcile_aggregate_resources(vmss_rows: list[dict], pool_rows: list[dict]) 
                 "desiredInstanceCount": source.get("desiredInstanceCount"),
             },
             "_backingVmss": [],
+            "_backingEvidenceReason": None,
         }
         pools[pool_id] = row
         key = _ownership_key(row, pool=True)
         if key:
             owners.setdefault(key, []).append(row)
+        else:
+            missing = [
+                label for field, label in (
+                    ("subscriptionId", "subscription ID"),
+                    ("nodeResourceGroup", "node resource group"),
+                    ("name", "pool name"),
+                ) if not str(row.get(field) or "").strip()
+            ]
+            row["_backingEvidenceReason"] = (
+                f"The pool's {', '.join(missing)} is missing from inventory; "
+                "backing VMSS ownership cannot be resolved."
+            )
 
     standalone: dict[str, dict] = {}
     models = {normalized_id(row.get("id")): row for row in vmss_rows}
@@ -126,9 +154,14 @@ def reconcile_aggregate_resources(vmss_rows: list[dict], pool_rows: list[dict]) 
             raise ValueError("Uniform VMSS inventory is missing an ID.")
         matched = owners.get(_ownership_key(source, pool=False), [])
         if matched:
-            for pool in matched:
-                pool["_backingVmss"].append(source)
-            if len(matched) != 1:
+            if len(matched) == 1:
+                matched[0]["_backingVmss"].append(source)
+            else:
+                for pool in matched:
+                    pool["_backingEvidenceReason"] = (
+                        "Backing VMSS ownership is ambiguous between AKS pools; "
+                        "the required models cannot be identified reliably."
+                    )
                 logging.warning("Ambiguous AKS ownership for VMSS %s: %d pools", resource_id, len(matched))
             continue
         if source.get("poolName"):
@@ -147,6 +180,10 @@ def reconcile_aggregate_resources(vmss_rows: list[dict], pool_rows: list[dict]) 
             )
         elif len(backing) != 1:
             logging.warning("AKS pool %s has %d observed backing models", pool["id"], len(backing))
+        if not backing and not pool["_backingEvidenceReason"]:
+            pool["_backingEvidenceReason"] = (
+                "No backing Uniform VMSS could be matched to this AKS pool in the returned inventory."
+            )
 
     return sorted([*standalone.values(), *pools.values()], key=lambda row: row["id"])
 
@@ -180,9 +217,10 @@ def prepare_aggregate_rows(rows: list[dict], reservation_rows: list[dict], mappi
             "powerState", "matchingCapacityReservationId", "matchingCapacityReservationName",
             "reservationStatus", "reservationCapacity", "reservationAssociatedCount",
             "reservationAllocatedCount", "isCapacityReservationAllocated",
-            "odcrSupportabilityStatus", "odcrRequirements",
         ):
             row[field] = None
+        row.setdefault("odcrSupportabilityStatus", None)
+        row.setdefault("odcrRequirements", None)
     return rows
 
 

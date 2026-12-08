@@ -206,6 +206,13 @@ summary is derived from semantic facet identifiers, uses feature-facing labels,
 and clears the report selection atomically; it does not expose or infer state
 from rendered chart or table labels.
 
+Coverage prerequisites use one feature-owned explicit-result resolver across
+drawers, report populations, issue filters and exports. It validates complete
+results and applicability rather than reconstructing missing checks as Passed.
+Structural Not-applicable checks are excluded from check counts, not from
+canonical resource populations. A null prerequisite domain remains independent
+of a null reservation domain.
+
 ## Rendering conventions
 
 ### Charts

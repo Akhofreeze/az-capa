@@ -7,7 +7,7 @@ of this document are follow-up refinements, not prerequisites for the current
 report.
 
 The [Uniform VMSS and AKS node pool extension](odcr-coverage-resource-types.md)
-defines the implemented schema-4 contract and records tenant discovery.
+defines the implemented schema-4 contract and records controlled-lab findings.
 It extends the VM behavior below with canonical Uniform VMSS/AKS pool rows,
 array zones, a local type filter and explicit not-evaluated populations.
 Evaluation percentages use only evaluated resources; planning totals include
@@ -15,6 +15,28 @@ every canonical resource once, including zero-scale resources.
 The [Deployment-zone display rules](odcr-coverage-resource-types.md#deployment-zone-display)
 define logical/physical naming, compact multi-zone labels, numeric ordering,
 and regional/unresolved handling.
+
+The extension's implemented
+[iteration-two prerequisite contract](odcr-coverage-resource-types.md#iteration-two-configuration-prerequisites)
+is configuration-only. Its [nine check rules](odcr-coverage-resource-types.md#approved-check-register)
+were approved on 2026-12-07; the exhaustive API and drawer/count contract was
+approved on 2026-12-08. Every evaluated resource type returns all nine check
+results explicitly. Applicability is declared in metadata; Not-applicable checks
+are hidden from drawers and excluded from check counts. Supported rows also
+open their all-green applicable checklist. This supersedes historical sparse/default
+decoding. Candidate check 10 is
+deferred, the single-field SKU catalogue representation is approved, and
+application implementation was authorized on 2026-12-08. Aggregate reservation/
+association remains not evaluated; association-process readiness and effective
+permissions are out of scope. The historical VM association derivation below
+is not an aggregate association contract.
+
+The [final prerequisite-slice review](odcr-coverage-resource-types.md#final-iteration-two-slice-review)
+records the resolved multi-model reason-detail gap: Failed/Unknown reasons now
+include per-cause affected/total counts over known owned models, with focused
+regression coverage. Classification and canonical resource counts are unchanged.
+The table, loading skeleton and CSV now place Prerequisite status
+immediately after ODCR coverage, before Reservation status.
 
 This document records the current ODCR Coverage report and VM table behavior,
 then specifies the report rework. It intentionally does not redesign the
@@ -565,11 +587,16 @@ Show which individual ODCR prerequisites have Unsupported or Unknown VM results.
   header has the native title **Unsupported or unknown VMs**.
 - Unsupported or unknown VMs is the distinct count of VMs for which that
   prerequisite's result is Failed or Unknown.
-- A VM logically has exactly one status for every prerequisite. The response is
-  sparse: Passed results are omitted from each row and are reconstructed using
-  `metadata.odcrRequirements.defaultStatus`; Failed and Unknown results are
-  returned explicitly in `odcrRequirements`.
-- Passed results do not contribute to the displayed count.
+- Every evaluated resource has exactly nine explicit prerequisite results in
+  shared definition order. The implemented
+  [iteration-two contract](odcr-coverage-resource-types.md#approved-schema-4-prerequisite-contract)
+  has no default-status reconstruction. Missing/duplicate/unexpected results,
+  invalid statuses and inconsistent applicability are explicit contract errors.
+- Passed and structurally Not-applicable results do not contribute to the
+  displayed issue count. Not-applicable checks are hidden from the drawer and
+  all check counts; the applicable denominator is eight for VMs and seven for
+  Uniform VMSS/standard AKS pools. Supported badges open the applicable
+  all-green checklist with Passed expanded and assumption explanations retained.
 - No percentage or grand total is shown. One VM can have a Failed or Unknown
   result for multiple prerequisites, so row counts are not mutually exclusive
   and their sum can exceed the number of affected VMs.
@@ -712,7 +739,8 @@ sequence.
 
 ### Separate prerequisite status
 
-Add a **Prerequisite status** column next to Reservation status.
+Place **Prerequisite status** immediately after **ODCR coverage**, followed by
+**Reservation status**, in the table, loading skeleton and CSV export.
 
 - It displays the backend `odcrSupportabilityStatus` value: Supported,
   Unsupported, or Unknown.

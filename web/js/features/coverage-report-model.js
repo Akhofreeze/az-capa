@@ -4,6 +4,77 @@ const COVERAGE_REQUIRED_CATEGORY_VALUES = Object.freeze([
   ...COVERAGE_REQUIRED_PRIORITIES.map((priority) => `required:${priority}`),
   "required:undefined",
 ]);
+const COVERAGE_REQUIREMENT_KEYS = Object.freeze([
+  "regularPriority", "dedicatedHost", "availabilitySet", "proximityPlacementGroup",
+  "ultraDisk", "legacyVMNVA", "vmssPlacementModel", "vmSkuSupport", "hibernation",
+]);
+const COVERAGE_PREREQUISITE_RESOURCE_TYPES = Object.freeze([
+  "microsoft.compute/virtualmachines",
+  "microsoft.compute/virtualmachinescalesets",
+  "microsoft.containerservice/managedclusters/agentpools",
+]);
+
+function coverageReportPrerequisites(row, metadata) {
+  const defect = (message) => {
+    throw new Error(`ODCR prerequisite contract error: ${message}`);
+  };
+  if (!row) return defect("missing resource");
+  const type = row.resourceType;
+  if (!COVERAGE_PREREQUISITE_RESOURCE_TYPES.includes(type)) {
+    return defect("unrecognized resource type");
+  }
+  if (row.odcrRequirements === null && row.odcrSupportabilityStatus === null) {
+    return { status: null, requirements: null };
+  }
+  const contract = metadata && metadata.odcrRequirements;
+  const definitions = contract && contract.definitions;
+  if (!contract || Object.hasOwn(contract, "defaultStatus")
+      || Object.hasOwn(contract, "defaultStatusByResourceType")
+      || !Array.isArray(definitions) || definitions.length !== COVERAGE_REQUIREMENT_KEYS.length) {
+    return defect("expected nine definitions with explicit applicability and no defaults");
+  }
+  for (const [index, key] of COVERAGE_REQUIREMENT_KEYS.entries()) {
+    const definition = definitions[index];
+    if (!definition || definition.key !== key) return defect("invalid definition order or keys");
+    const expectedTypes = key === "availabilitySet" || key === "hibernation"
+      ? COVERAGE_PREREQUISITE_RESOURCE_TYPES.slice(0, 1)
+      : key === "vmssPlacementModel" ? COVERAGE_PREREQUISITE_RESOURCE_TYPES.slice(1)
+        : COVERAGE_PREREQUISITE_RESOURCE_TYPES;
+    const declared = definition.applicableResourceTypes;
+    if (!Array.isArray(declared) || declared.length !== expectedTypes.length
+        || new Set(declared).size !== declared.length
+        || expectedTypes.some((value) => !declared.includes(value))) {
+      return defect(`invalid applicability for ${key}`);
+    }
+  }
+  const results = row.odcrRequirements;
+  if (!Array.isArray(results) || results.length !== definitions.length) {
+    return defect("missing or unexpected results; expected nine explicit results");
+  }
+  const requirements = definitions.map((definition, index) => {
+    const result = results[index];
+    if (!result || result.key !== definition.key) {
+      return defect("missing, duplicate, unexpected or out-of-order result keys");
+    }
+    if (!["Passed", "Failed", "Unknown", "Not applicable"].includes(result.status)) {
+      return defect(`invalid status for ${result.key}`);
+    }
+    const applicable = definition.applicableResourceTypes.includes(type);
+    if (applicable === (result.status === "Not applicable")) {
+      return defect(`result inconsistent with applicability for ${result.key}`);
+    }
+    return {
+      ...definition, ...result,
+      reason: result.reason || (result.status === "Failed" ? definition.failureReason : null),
+    };
+  }).filter((result) => result.status !== "Not applicable");
+  const status = requirements.some((result) => result.status === "Failed") ? "Unsupported"
+    : requirements.some((result) => result.status === "Unknown") ? "Unknown" : "Supported";
+  if (row.odcrSupportabilityStatus !== status) {
+    return defect("overall status is inconsistent with explicit results");
+  }
+  return { status, requirements };
+}
 
 function coverageReportCategoryKey(row) {
   const coverage = row && row.odcrCoverage;
@@ -33,12 +104,12 @@ function coverageReportAssociation(row) {
 }
 
 function coverageReportRequirementStatus(row, requirementKey, metadata) {
-  if (row && row.odcrRequirements === null) return null;
-  const explicit = (row && row.odcrRequirements || [])
-    .find((result) => result.key === requirementKey);
-  return explicit && explicit.status
-    || metadata && metadata.odcrRequirements && metadata.odcrRequirements.defaultStatus
-    || "Passed";
+  const { requirements } = coverageReportPrerequisites(row, metadata);
+  if (requirements === null) return null;
+  if (!COVERAGE_REQUIREMENT_KEYS.includes(requirementKey)) {
+    throw new Error(`ODCR prerequisite contract error: unexpected requirement ${requirementKey}`);
+  }
+  return row.odcrRequirements.find((result) => result.key === requirementKey).status;
 }
 
 function coverageReportPercentage(numerator, denominator) {
@@ -198,6 +269,7 @@ function buildCoverageReportViewModel({
   groupBy = "subscription",
   groupDescriptor,
 }) {
+  referenceRows.forEach((row) => coverageReportPrerequisites(row, metadata));
   if (groupBy !== "none" && typeof groupDescriptor !== "function") {
     throw new Error("Coverage report grouping requires a group descriptor");
   }
@@ -209,6 +281,9 @@ function buildCoverageReportViewModel({
     prerequisites: visualPopulations && visualPopulations.prerequisites || referenceRows,
     prerequisiteIssues: visualPopulations && visualPopulations.prerequisiteIssues || referenceRows,
   };
+  for (const rows of Object.values(populations)) {
+    rows.forEach((row) => coverageReportPrerequisites(row, metadata));
+  }
   const markingGroups = coverageReportGroups(populations.marking, groupBy, groupDescriptor);
   const coverageGroups = coverageReportGroups(populations.coverage, groupBy, groupDescriptor);
   const unassociationGroups = coverageReportGroups(populations.unassociation, groupBy, groupDescriptor);
@@ -279,8 +354,8 @@ function createCoverageReportFacetMatchers({ groupDescriptor, metadata }) {
     association: (row, value) => coverageReportAssociation(row) === value,
     reservationStatus: (row, value) => value === "not_evaluated"
       ? row.reservationStatus == null : row.reservationStatus === value,
-    prerequisiteStatus: (row, value) => value === "not_evaluated"
-      ? row.odcrSupportabilityStatus == null : row.odcrSupportabilityStatus === value,
+    prerequisiteStatus: (row, value) =>
+      coverageReportPrerequisites(row, metadata).status === (value === "not_evaluated" ? null : value),
     prerequisiteIssue: (row, value) => ["Failed", "Unknown"].includes(
       coverageReportRequirementStatus(row, value, metadata)
     ),

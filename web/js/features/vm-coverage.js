@@ -102,6 +102,7 @@ function createVmCoverageFeature() {
           signal: request.signal,
         });
         if (!this._vmRequests.isCurrent(request.id)) return;
+        (data.value || []).forEach((row) => coverageReportPrerequisites(row, data.metadata));
         this.vmMetadata = data.metadata || null;
         this.vms = data.value || [];
         this._coverageReportModel = null;
@@ -115,7 +116,12 @@ function createVmCoverageFeature() {
         this.vmLoadDurationMs = performance.now() - startedAt;
         this.vmLoadedAt = Date.now();
       } catch (err) {
-        if (err && err.name === "AbortError") return;
+        if (err && err.name === "AbortError" || !this._vmRequests.isCurrent(request.id)) return;
+        this.vms = [];
+        this.filteredVms = [];
+        this.paginatedVms = [];
+        this.coverageReportView = null;
+        this.vmsLoaded = false;
         this.notify(`Failed to load resources: ${err.message || err}`);
       } finally {
         if (this._vmRequests.isCurrent(request.id)) this.vmsLoading = false;
@@ -530,6 +536,7 @@ function createVmCoverageFeature() {
     },
 
     exportVmsCsv() {
+      this.filteredVms.forEach((row) => coverageReportPrerequisites(row, this.vmMetadata));
       const columns = [
         ["Name", (vm) => coverageResourceName(vm)],
         ["Resource type", (vm) => vm.resourceType],
@@ -546,8 +553,8 @@ function createVmCoverageFeature() {
         ["Deployment", (vm) => this.deploymentDisplay(vm)],
         ["VM size", (vm) => vm.vmSize],
         ["ODCR coverage", (vm) => this.odcrCoverageText(vm)],
+        ["Prerequisite status", (vm) => coverageReportPrerequisites(vm, this.vmMetadata).status ?? "Not implemented"],
         ["Reservation status", (vm) => vm.reservationStatus ?? "Not implemented"],
-        ["Prerequisite status", (vm) => vm.odcrSupportabilityStatus ?? "Not implemented"],
         ["Capacity reservation group", (vm) => vm.capacityReservationGroupName],
         ["Capacity reservation", (vm) => vm.matchingCapacityReservationName],
         ["Allocation", (vm) => vm.reservationAllocatedCount],
@@ -773,34 +780,24 @@ function createVmCoverageFeature() {
     },
 
     hasOdcrDetails(vm) {
-      return this.odcrRequirementCodes(vm, "Failed").length > 0
-        || this.odcrRequirementCodes(vm, "Unknown").length > 0;
+      return coverageReportPrerequisites(vm, this.vmMetadata).requirements !== null;
     },
 
     openOdcrDetails(vm) {
       if (this.hasOdcrDetails(vm)) {
-        const results = new Map((vm.odcrRequirements || []).map((result) => [result.key, result]));
-        const requirementMetadata = this.vmMetadata && this.vmMetadata.odcrRequirements;
-        const defaultStatus = (requirementMetadata && requirementMetadata.defaultStatus) || "Passed";
-        const definitions = (requirementMetadata && requirementMetadata.definitions) || [];
+        const { requirements } = coverageReportPrerequisites(vm, this.vmMetadata);
         this.odcrDetailsVm = {
           ...vm,
-          odcrRequirements: definitions.map((definition) => {
-            const result = results.get(definition.key) || { key: definition.key, status: defaultStatus };
-            return {
-              ...definition,
-              ...result,
-              reason: result.reason || (result.status === "Failed" ? definition.failureReason : null),
-            };
-          }),
+          odcrRequirements: requirements,
         };
-        const hasFailures = this.odcrRequirementCodes(vm, "Failed").length > 0;
-        this.odcrGroupOpen = { passed: false, failed: hasFailures, unknown: !hasFailures };
+        const hasFailures = requirements.some((result) => result.status === "Failed");
+        const hasUnknown = requirements.some((result) => result.status === "Unknown");
+        this.odcrGroupOpen = { passed: !hasFailures && !hasUnknown, failed: hasFailures, unknown: !hasFailures && hasUnknown };
       }
     },
 
     odcrRequirementCodes(vm, status) {
-      return (vm && vm.odcrRequirements || [])
+      return (coverageReportPrerequisites(vm, this.vmMetadata).requirements || [])
         .filter((result) => result.status === status)
         .map((result) => result.key);
     },
@@ -841,7 +838,7 @@ function createVmCoverageFeature() {
 
     odcrRequirementClass(status) {
       switch (status) {
-        case "Passed": case "Not applicable": case "To be implemented": return "ok";
+        case "Passed": return "ok";
         case "Failed": return "err";
         case "Unknown": return "warn";
         default: return "muted";
@@ -855,14 +852,13 @@ function createVmCoverageFeature() {
     },
 
     showOdcrRequirementReason(requirement) {
-      return requirement.status !== "Passed" && requirement.status !== "Not applicable";
+      return Boolean(requirement.reason || requirement.observedValue != null || requirement.resourceId);
     },
 
     odcrRequirementGroups() {
       if (!this.odcrDetailsVm) return [];
-      const requirements = this.odcrDetailsVm.odcrRequirements || [];
-      const passedStatuses = new Set(["Passed", "Not applicable", "To be implemented"]);
-      const passed = requirements.filter((item) => passedStatuses.has(item.status));
+      const requirements = this.odcrDetailsVm.odcrRequirements;
+      const passed = requirements.filter((item) => item.status === "Passed");
       const failed = requirements.filter((item) => item.status === "Failed");
       const unknown = requirements.filter((item) => item.status === "Unknown");
       return [

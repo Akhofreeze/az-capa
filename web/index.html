@@ -945,8 +945,8 @@
                         <th>Deployment</th>
                         <th>Size</th>
                         <th>ODCR coverage</th>
-                        <th class="reservation-status-column">Reservation status</th>
                         <th>Prerequisite status</th>
+                        <th class="reservation-status-column">Reservation status</th>
                         <th>Capacity reservation group</th>
                         <th>Capacity reservation</th>
                         <th>Allocation</th>
@@ -970,8 +970,8 @@
                           <td><span class="skeleton-block"></span></td>
                           <td><span class="skeleton-block"></span></td>
                           <td><span class="skeleton-block"></span></td>
-                          <td class="reservation-status-column"><span class="skeleton-block"></span></td>
                           <td><span class="skeleton-block"></span></td>
+                          <td class="reservation-status-column"><span class="skeleton-block"></span></td>
                           <td><span class="skeleton-block"></span></td>
                           <td><span class="skeleton-block"></span></td>
                           <td><span class="skeleton-block"></span></td>
@@ -1049,6 +1049,9 @@
                       <th :aria-sort="vmSort.key === 'odcrCoverage' ? (vmSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'">
                         <button class="sort-button" @click="cycleVmSort('odcrCoverage')">ODCR coverage <span x-text="vmSortIndicator('odcrCoverage')"></span></button>
                       </th>
+                      <th :aria-sort="vmSort.key === 'odcrSupportabilityStatus' ? (vmSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'">
+                        <button class="sort-button" @click="cycleVmSort('odcrSupportabilityStatus')">Prerequisite status <span x-text="vmSortIndicator('odcrSupportabilityStatus')"></span></button>
+                      </th>
                       <th class="tooltip-header reservation-status-column" :aria-sort="vmSort.key === 'reservationStatus' ? (vmSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'">
                         <span class="header-with-info">
                           <button class="sort-button" @click="cycleVmSort('reservationStatus')">Reservation status <span x-text="vmSortIndicator('reservationStatus')"></span></button>
@@ -1065,9 +1068,6 @@
                             </span>
                           </span>
                         </span>
-                      </th>
-                      <th :aria-sort="vmSort.key === 'odcrSupportabilityStatus' ? (vmSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'">
-                        <button class="sort-button" @click="cycleVmSort('odcrSupportabilityStatus')">Prerequisite status <span x-text="vmSortIndicator('odcrSupportabilityStatus')"></span></button>
                       </th>
                       <th :aria-sort="vmSort.key === 'capacityReservationGroupName' ? (vmSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'">
                         <button class="sort-button" @click="cycleVmSort('capacityReservationGroupName')">Capacity reservation group <span x-text="vmSortIndicator('capacityReservationGroupName')"></span></button>
@@ -1135,16 +1135,17 @@
                               title="Edit ODCR coverage decision" aria-label="Edit ODCR coverage decision">&#9998;</button>
                           </span>
                         </td>
-                        <td class="reservation-status-column">
-                          <span class="badge status-badge" :class="reservationStatusClass(vm.reservationStatus)"
-                            x-text="vm.reservationStatus ?? 'Not implemented'"></span>
-                        </td>
                         <td>
                           <button type="button" class="badge status-badge"
                             :class="prerequisiteStatusClass(vm.odcrSupportabilityStatus) + (hasOdcrDetails(vm) ? ' actionable' : '')"
                             :disabled="!hasOdcrDetails(vm)" @click.stop="openOdcrDetails(vm)"
+                            @keydown.enter.stop @keydown.space.stop
                             x-text="vm.odcrSupportabilityStatus ?? 'Not implemented'"
                             :title="hasOdcrDetails(vm) ? 'View ODCR prerequisites' : vm.odcrSupportabilityStatus"></button>
+                        </td>
+                        <td class="reservation-status-column">
+                          <span class="badge status-badge" :class="reservationStatusClass(vm.reservationStatus)"
+                            x-text="vm.reservationStatus ?? 'Not implemented'"></span>
                         </td>
                         <td>
                           <a x-show="vm.capacityReservationGroupId" :href="resourcePortalUrl(vm.capacityReservationGroupId)"
@@ -2586,7 +2587,7 @@
                       </div>
                       <div class="requirement-detail" x-show="showOdcrRequirementReason(requirement)">
                         <p x-text="requirement.reason"></p>
-                        <div><span class="muted">Observed: </span><span x-text="requirement.observedValue"></span></div>
+                        <div x-show="requirement.observedValue != null"><span class="muted">Observed: </span><span x-text="requirement.observedValue"></span></div>
                         <div class="mono requirement-resource" x-show="requirement.resourceId" x-text="requirement.resourceId"></div>
                       </div>
                     </section>

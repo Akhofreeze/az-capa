@@ -62,6 +62,18 @@ Services own refresh planning, scope reconciliation, feature rules, report
 projection, and coordination between clients and stores. They do not import
 Azure Functions request or response types.
 
+ODCR inventory reconciliation retains canonical pool identities and explicit
+backing-ownership uncertainty. Configuration prerequisites are evaluated in
+`services/odcr_prerequisites.py`, independently of VM reservation lifecycle
+enrichment. Narrow native ARG evidence stays internal; public projection
+validates nine exhaustive, ordered results and declared applicability. All
+required size/region pairs share the existing stored-catalogue lookup; report
+evaluation neither refreshes the catalogue nor adds Azure retrieval paths.
+At this inventory boundary, known computed prerequisite flags normalize ARG's
+projected integer `0`/`1` encoding to booleans. Native nested configuration
+values remain uncoerced so malformed capabilities cannot become successful
+defaults.
+
 ### Storage
 
 Stores own entity keys, serialization, batching, checkpoints, snapshots, and

@@ -1,16 +1,68 @@
 const fs = require("node:fs");
 
 const REFERENCE_TIME = "2026-01-31T12:00:00.000Z";
+const RESOURCE_TYPES = [
+  "microsoft.compute/virtualmachines",
+  "microsoft.compute/virtualmachinescalesets",
+  "microsoft.containerservice/managedclusters/agentpools",
+];
 const REQUIREMENTS = [
   { key: "regularPriority", label: "Not an Azure Spot instance", failureReason: "Spot VMs aren't supported by on-demand capacity reservations." },
   { key: "dedicatedHost", label: "No dedicated host", failureReason: "VMs deployed on Azure Dedicated Hosts aren't supported by ODCR." },
   { key: "availabilitySet", label: "No availability set", failureReason: "Availability sets aren't supported by ODCR. The VM's update-domain placement is inherited from this availability set and isn't reported as a separate failure." },
   { key: "proximityPlacementGroup", label: "No proximity placement group", failureReason: "Proximity placement groups are an unsupported ODCR deployment constraint." },
-  { key: "ultraDisk", label: "No Ultra Disk Storage", failureReason: "Azure Ultra Disk Storage isn't supported with ODCR." },
+  { key: "ultraDisk", label: "Ultra Disk capability disabled", failureReason: "Ultra capability is enabled and is not supported by ODCR." },
   { key: "legacyVMNVA", label: "Eligible for the ODCR capacity SLA (no LegacyVMNVA tag)", failureReason: "The ODCR SLA doesn't apply to deployments using the LegacyVMNVA tag." },
   { key: "vmssPlacementModel", label: "VMSS placement model" },
   { key: "vmSkuSupport", label: "VM SKU supports ODCR", failureReason: "This VM SKU doesn't support on-demand capacity reservations in this region." },
-];
+  { key: "hibernation", label: "Hibernation capability disabled", failureReason: "Hibernation capability is enabled. Azure does not support associating this VM with a capacity reservation group." },
+].map((definition) => ({
+  ...definition,
+  applicableResourceTypes: ["availabilitySet", "hibernation"].includes(definition.key)
+    ? RESOURCE_TYPES.slice(0, 1)
+    : definition.key === "vmssPlacementModel" ? RESOURCE_TYPES.slice(1) : [...RESOURCE_TYPES],
+}));
+
+function prerequisites(resourceType, overrides = {}) {
+  const results = REQUIREMENTS.map((definition) => ({
+    key: definition.key,
+    status: definition.applicableResourceTypes.includes(resourceType) ? "Passed" : "Not applicable",
+    ...overrides[definition.key],
+  }));
+  return {
+    odcrRequirements: results,
+    odcrSupportabilityStatus: results.some((result) => result.status === "Failed") ? "Unsupported"
+      : results.some((result) => result.status === "Unknown") ? "Unknown" : "Supported",
+  };
+}
+
+function aggregatePrerequisites(resourceType, scenario) {
+  if (resourceType === RESOURCE_TYPES[2] && scenario === 4) {
+    return prerequisites(resourceType, Object.fromEntries(
+      REQUIREMENTS.filter((definition) => definition.applicableResourceTypes.includes(resourceType))
+        .map((definition) => [definition.key, {
+          status: "Unknown",
+          reason: "No backing VMSS model matched the synthetic pool's usable ownership inputs.",
+        }])
+    ));
+  }
+  if (scenario % 3 === 1 || resourceType === RESOURCE_TYPES[2] && scenario === 5) {
+    return prerequisites(resourceType, {
+      legacyVMNVA: { status: "Failed", reason: "The synthetic backing model has a LegacyVMNVA tag key (its value is irrelevant to SLA eligibility)." },
+    });
+  }
+  if (scenario % 3 === 2) {
+    return prerequisites(resourceType, {
+      vmssPlacementModel: {
+        status: "Unknown", observedValue: "platformFaultDomainCount: 2",
+        reason: "The synthetic model has two fault domains without verified series-specific support.",
+      },
+    });
+  }
+  return prerequisites(resourceType, {
+    ultraDisk: { status: "Passed", observedValue: "Disabled (assumed)", reason: "The optional Ultra capability property was omitted on the readable synthetic sources; treated as disabled under the reporting policy." },
+  });
+}
 
 function unusedHoursForDay(day, seed, deleted) {
   if (deleted) return day >= 15 + Math.floor(seed / 3) * 2 ? 0 : 4 + (day * 3 + seed) % 17;
@@ -113,10 +165,10 @@ function generateFixtures() {
         const reservationIndex = [0, 1, 2, 0, 2, 1, 0][index];
         const reservation = reservations[reservations.length - 4 + reservationIndex];
         const requirement = index === 4
-          ? [{ key: "vmSkuSupport", status: "Unknown", reason: "Synthetic SKU reference is unavailable for this VM." }]
+          ? { vmSkuSupport: { status: "Unknown", reason: "Synthetic SKU reference is unavailable for this VM." } }
           : index === 5
-            ? [{ key: "regularPriority", status: "Failed" }]
-            : [];
+            ? { regularPriority: { status: "Failed", observedValue: "Spot" } }
+            : { hibernation: { status: "Passed", observedValue: "Disabled (assumed)", reason: "The optional VM hibernation capability property was omitted; treated as disabled under the reporting policy." } };
         const decision = ["required", "required", "required", "not_required", null, "not_required", null][index];
         resources.push({
           ...common, id: `/subscriptions/${subscription.id}/resourcegroups/${resourceGroup}/providers/microsoft.compute/virtualmachines/${name}`,
@@ -133,8 +185,7 @@ function generateFixtures() {
           reservationAssociatedCount: matched ? [2, 1, 2][reservationIndex] : null,
           reservationAllocatedCount: matched ? [2, 0, 1][reservationIndex] : null,
           isCapacityReservationAllocated: matched ? [0, 3, 4].includes(index) : null,
-          odcrSupportabilityStatus: index === 4 ? "Unknown" : index === 5 ? "Unsupported" : "Supported",
-          odcrRequirements: requirement,
+          ...prerequisites(RESOURCE_TYPES[0], requirement),
           odcrCoverage: coverageDecision(decision, decision === "required" ? ["high", "medium", "low"][index] : null),
         });
       }
@@ -147,7 +198,6 @@ function generateFixtures() {
         reservationStatus: null, reservationCapacity: null,
         reservationAssociatedCount: null, reservationAllocatedCount: null,
         isCapacityReservationAllocated: null,
-        odcrSupportabilityStatus: null, odcrRequirements: null,
       };
       const vmssName = `vmss-demo-${subscriptionIndex + 1}-${location.id}`;
       const vmssAssociated = subscriptionIndex !== 1;
@@ -158,6 +208,7 @@ function generateFixtures() {
         capacityReservationGroupId: vmssAssociated ? groupId : null,
         capacityReservationGroupName: vmssAssociated ? groupName : null,
         typeDetails: { desiredInstanceCount: (subscriptionIndex + locationIndex) % 3 === 0 ? 0 : 3 + subscriptionIndex },
+        ...aggregatePrerequisites(RESOURCE_TYPES[1], subscriptionIndex * locations.length + locationIndex),
         odcrCoverage: coverageDecision(["required", "not_required", null][subscriptionIndex], subscriptionIndex === 0 ? "high" : null),
       });
 
@@ -184,14 +235,15 @@ function generateFixtures() {
         resourceType: "microsoft.containerservice/managedclusters/agentpools", name: poolName,
         capacityReservationGroupId: poolAssociated ? groupId : null,
         capacityReservationGroupName: poolAssociated ? groupName : null,
-        typeDetails, odcrCoverage: coverageDecision(locationIndex === 0 ? "required" : null, locationIndex === 0 ? "medium" : null),
+        typeDetails, ...aggregatePrerequisites(RESOURCE_TYPES[2], scenario),
+        odcrCoverage: coverageDecision(locationIndex === 0 ? "required" : null, locationIndex === 0 ? "medium" : null),
       });
     }
   }
   return {
     referenceTime: REFERENCE_TIME, subscriptions, locations,
     coverage: {
-      metadata: { ...metadata, schemaVersion: 4, odcrRequirements: { defaultStatus: "Passed", definitions: REQUIREMENTS } },
+      metadata: { ...metadata, schemaVersion: 4, odcrRequirements: { definitions: REQUIREMENTS } },
       value: resources,
     },
     usage: {

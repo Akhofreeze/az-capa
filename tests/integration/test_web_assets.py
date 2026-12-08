@@ -9,6 +9,44 @@ from functions.web_bp import WEB_DIR, zzz_spa_fallback
 
 
 class WebAssetTests(unittest.TestCase):
+    def test_prerequisite_column_follows_coverage_in_table_skeleton_and_export(self):
+        index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(
+            index,
+            r"<th>ODCR coverage</th>\s*<th>Prerequisite status</th>\s*"
+            r'<th class="reservation-status-column">Reservation status</th>',
+        )
+        self.assertRegex(
+            index,
+            r"cycleVmSort\('odcrCoverage'\)[\s\S]*?</th>\s*"
+            r"<th[^>]*>[\s\S]*?cycleVmSort\('odcrSupportabilityStatus'\)[\s\S]*?</th>\s*"
+            r"<th[^>]*>[\s\S]*?cycleVmSort\('reservationStatus'\)",
+        )
+        self.assertRegex(
+            index,
+            r'openCoverageEditor\(vm\)[\s\S]*?</td>\s*<td>\s*<button[^>]*'
+            r'openOdcrDetails\(vm\)[\s\S]*?</td>\s*<td class="reservation-status-column">',
+        )
+        coverage = (WEB_DIR / "js" / "features" / "vm-coverage.js").read_text(encoding="utf-8")
+        self.assertRegex(
+            coverage,
+            r'\["ODCR coverage",[^\n]+\n\s*\["Prerequisite status",[^\n]+\n\s*'
+            r'\["Reservation status",',
+        )
+
+    def test_prerequisite_badge_keyboard_activation_does_not_toggle_resource_selection(self):
+        index = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        badge = re.search(
+            r'<button\b[^>]*@click\.stop="openOdcrDetails\(vm\)"[^>]*>',
+            index,
+        )
+        self.assertIsNotNone(badge)
+        self.assertIn("@keydown.enter.stop", badge.group(0))
+        self.assertIn("@keydown.space.stop", badge.group(0))
+        self.assertNotIn("@keydown.stop", badge.group(0))
+        self.assertNotIn("@keydown.enter.prevent", badge.group(0))
+        self.assertIn('x-show="requirement.observedValue != null"', index)
+
     def test_shared_resource_icons_are_served_as_svg(self):
         resources = (WEB_DIR / "js" / "shared" / "resources.js").read_text(encoding="utf-8")
         for asset in set(re.findall(r'"(icons/[^"]+\.svg)"', resources)):
