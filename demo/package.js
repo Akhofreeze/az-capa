@@ -1,10 +1,18 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
+const vm = require("node:vm");
 const { generateFixtures } = require("./generate-fixtures");
 
 const root = path.resolve(__dirname, "..");
 const output = path.join(root, "artifacts", "demo", "az-capa");
+const coverageModelPath = path.join(root, "web", "js", "features", "coverage-report-model.js");
+// Reuse the browser's classic script without maintaining a second contract validator.
+const coverageValidators = vm.runInNewContext(
+  fs.readFileSync(coverageModelPath, "utf8")
+    + "\n({ validateCoverageProtection, coveragePrerequisiteDefinitions, coverageReportPrerequisites });",
+  {}, { filename: coverageModelPath },
+);
 
 function filesIn(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -17,6 +25,14 @@ function filesIn(directory) {
 function replaceOnce(source, marker, replacement) {
   assert.equal(source.split(marker).length, 2, `Expected exactly one packaging marker: ${marker}`);
   return source.replace(marker, () => replacement);
+}
+
+function validateCoverage(coverage) {
+  coverageValidators.validateCoverageProtection(coverage);
+  coverageValidators.coveragePrerequisiteDefinitions(coverage.metadata);
+  for (const row of coverage.value) {
+    coverageValidators.coverageReportPrerequisites(row, coverage.metadata);
+  }
 }
 
 function validatePackage(directory) {
@@ -35,6 +51,7 @@ function validatePackage(directory) {
   }
   const fixture = JSON.parse(fs.readFileSync(path.join(directory, "demo", "fixtures.json"), "utf8"));
   assert(fixture.coverage.value.length > 20 && fixture.usage.capacityReservations.length > 20);
+  validateCoverage(fixture.coverage);
   for (const filename of filesIn(directory)) {
     const relative = path.relative(directory, filename);
     assert([".html", ".js", ".css", ".svg", ".txt", ".json"].includes(path.extname(filename)) || ["LICENSE", ".nojekyll"].includes(relative),
@@ -76,4 +93,4 @@ function buildDemo() {
 }
 
 if (require.main === module) buildDemo();
-module.exports = { buildDemo, validatePackage };
+module.exports = { buildDemo, validatePackage, validateCoverage };

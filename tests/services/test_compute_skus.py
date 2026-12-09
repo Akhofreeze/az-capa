@@ -179,7 +179,11 @@ class ComputeSkuCatalogTests(unittest.TestCase):
 class ComputeSkuPipelineTests(unittest.TestCase):
     def test_flattened_vm_standalone_and_owned_models_share_one_catalog_only_lookup(self):
         vm = {"resourceType": VM, "vmSize": "Standard_Shared", "location": "eastus"}
-        standalone = {"resourceType": VMSS, "vmSize": "Standard_Shared", "location": "eastus"}
+        duplicate = {"vmSize": "Standard_Duplicate", "location": "eastus"}
+        standalone = {
+            "resourceType": VMSS, "vmSize": "Standard_Shared", "location": "eastus",
+            "_duplicatePrerequisiteSources": [duplicate],
+        }
         models = [
             {"resourceType": VMSS, "vmSize": "Standard_Shared", "location": "eastus"},
             {"resourceType": VMSS, "vmSize": "Standard_Model", "location": "eastus"},
@@ -192,6 +196,7 @@ class ComputeSkuPipelineTests(unittest.TestCase):
         expected_pairs = {
             ("Standard_Shared", "eastus"), ("Standard_Desired", "eastus"),
             ("Standard_Model", "eastus"), ("Standard_Shared", "westeurope"),
+            ("Standard_Duplicate", "eastus"),
         }
         matches = {
             (size.lower(), region): {
@@ -213,10 +218,9 @@ class ComputeSkuPipelineTests(unittest.TestCase):
         self.assertEqual([call.find_pairs(expected_pairs)], store.mock_calls)
         fetch.assert_not_called()
         refresh.assert_not_called()
-        for source in [vm, standalone, pool, *models]:
+        for source in [vm, standalone, duplicate, pool, *models]:
             self.assertIs(matches[(source["vmSize"].lower(), source["location"])], source["_skuRecord"])
             self.assertIsNone(source["_skuLookupReason"])
-            self.assertFalse(source["capacityReservationSupported"])
         self.assertIs(vm["_skuRecord"], standalone["_skuRecord"])
         self.assertIs(vm["_skuRecord"], models[0]["_skuRecord"])
 
@@ -280,7 +284,7 @@ class ComputeSkuPipelineTests(unittest.TestCase):
             allow_live_fallback=True,
         )
 
-    def test_enriches_vm_rows_with_supported_unsupported_and_unknown_results(self):
+    def test_enriches_vm_rows_with_raw_catalogue_records_and_lookup_errors(self):
         store = MagicMock()
         store.find_pairs.return_value = (
             {
@@ -299,11 +303,11 @@ class ComputeSkuPipelineTests(unittest.TestCase):
         result = ComputeSkuPipeline(store).enrich_vm_rows(rows)
 
         self.assertIs(result, rows)
-        self.assertTrue(result[0]["capacityReservationSupported"])
-        self.assertFalse(result[1]["capacityReservationSupported"])
-        self.assertIsNone(result[2]["capacityReservationSupported"])
-        self.assertEqual("table unavailable", result[2]["capacityReservationSupportReason"])
-        self.assertIn("No Compute SKU catalog record", result[3]["capacityReservationSupportReason"])
+        self.assertIs(store.find_pairs.return_value[0][("standard_d2s_v5", "eastus")], result[0]["_skuRecord"])
+        self.assertIs(store.find_pairs.return_value[0][("standard_d4s_v5", "eastus")], result[1]["_skuRecord"])
+        self.assertIsNone(result[2]["_skuRecord"])
+        self.assertEqual("table unavailable", result[2]["_skuLookupReason"])
+        self.assertIn("No Compute SKU catalog record", result[3]["_skuLookupReason"])
         store.find_pairs.assert_called_once()
 
     def test_enrichment_retains_raw_records_including_old_missing_keys_without_boolean_fallback(self):
@@ -332,11 +336,9 @@ class ComputeSkuPipelineTests(unittest.TestCase):
         for row, record in zip(result, (old, null_types, malformed_types, old)):
             self.assertIs(record, row["_skuRecord"])
             self.assertIsNone(row["_skuLookupReason"])
+            self.assertNotIn("capacityReservationSupported", row)
+            self.assertNotIn("capacityReservationSupportReason", row)
         self.assertNotIn("supportedCapacityReservationTypes", old)
-        self.assertTrue(result[0]["capacityReservationSupported"])
-        self.assertFalse(result[1]["capacityReservationSupported"])
-        self.assertIsNone(result[2]["capacityReservationSupported"])
-        self.assertIn("does not report ODCR support", result[2]["capacityReservationSupportReason"])
 
     def test_enrichment_reports_missing_configuration_missing_record_and_lookup_errors(self):
         store = MagicMock()
@@ -352,8 +354,6 @@ class ComputeSkuPipelineTests(unittest.TestCase):
 
         for row in result:
             self.assertIsNone(row["_skuRecord"])
-            self.assertIsNone(row["capacityReservationSupported"])
-            self.assertEqual(row["capacityReservationSupportReason"], row["_skuLookupReason"])
         self.assertIn("No Compute SKU catalog record", result[0]["_skuLookupReason"])
         self.assertEqual("catalog read failed", result[1]["_skuLookupReason"])
         self.assertIn("VM size", result[2]["_skuLookupReason"])
@@ -368,7 +368,6 @@ class ComputeSkuPipelineTests(unittest.TestCase):
 
         self.assertIsNone(result[0]["_skuRecord"])
         self.assertIn("lookup failed: unavailable", result[0]["_skuLookupReason"])
-        self.assertEqual(result[0]["capacityReservationSupportReason"], result[0]["_skuLookupReason"])
 
 
 if __name__ == "__main__":

@@ -149,7 +149,7 @@ Create app role**. Create both enabled roles:
 
 | Display name | Allowed member types | Value | Description | Enable this app role |
 |---|---|---|---|---|
-| User | Users/Groups | `User` | Use ODCR reports and edit visible VM coverage decisions. | Yes (checked) |
+| User | Users/Groups | `User` | Use ODCR reports and edit coverage decisions for visible VMs, Uniform VMSS, and AKS pools. | Yes (checked) |
 | Admin | Users/Groups | `Admin` | Use reports and administer Settings, Business Context, collection pipelines, and Notifications. | Yes (checked) |
 
 Keep the generated role IDs stable. Do not delete and recreate roles during a
@@ -206,7 +206,7 @@ The Entra configuration is complete.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `/api/odcr/coverage` returns 401 | No forwarded user token (token store off, or ARM scope missing) | Re-deploy `infra/auth.bicep`; sign out/in |
-| Empty VM list for a user who has access | Admin consent not granted, or wrong login scope | Step 3 admin consent; verify `loginParameters` scope |
+| Empty Coverage resource list for a user who has access | Admin consent not granted, or wrong login scope | Step 3 admin consent; verify `loginParameters` scope |
 | `X-MS-TOKEN-AAD-ACCESS-TOKEN` absent in `.auth/me` | `tokenStore.enabled` false | Set it true in `authsettingsV2` |
 | Forwarded token expired after ~1h | No `offline_access` / no refresh | Add `offline_access` to the scope; `tokenRefreshExtensionHours` set |
 | Sign-in loops / audience error | `allowedAudiences` / `clientId` mismatch | Ensure `api://<appId>` and `clientId` match the registration |

@@ -226,14 +226,35 @@ def _sku_result(row, source):
     return _result("Unknown", "Reservation-type evidence is empty, malformed or unrecognized.", observed, row.get("id"))
 
 
+def prerequisite_evidence(row):
+    return {field: row[field] for field in (
+        "id", "vmSize", "location", "modelConfiguration", "poolConfiguration",
+        "_prerequisiteSourceUsable", "_prerequisiteConfiguration", "_prerequisiteKeys",
+        "_tagEvidenceUsable", "hasLegacyVMNVATag", "_skuSourceUsable",
+        "_skuRecord", "_skuLookupReason",
+    ) if field in row}
+
+
+def prerequisite_sources(row):
+    return [row, *row.get("_duplicatePrerequisiteSources", [])]
+
+
 def required_sku_rows(rows):
     """Flatten required sources so the existing catalogue lookup deduplicates all pairs."""
     sources = []
     for row in rows:
-        sources.append(row)
-        if row.get("resourceType") == POOL:
-            sources.extend(row.get("_backingVmss") or [])
+        required = [row, *(row.get("_backingVmss") or [])] if row.get("resourceType") == POOL else [row]
+        for source in required:
+            sources.extend(prerequisite_sources(source))
     return sources
+
+
+def _prerequisite_result(row, kind, key, *, backing=False):
+    return _combine([
+        _tag_result(source) if key == "legacyVMNVA"
+        else _source_result(source, kind, key, backing=backing)
+        for source in prerequisite_sources(row)
+    ])
 
 
 def evaluate(row, definitions):
@@ -250,11 +271,11 @@ def evaluate(row, definitions):
             value = _result("Not applicable", "This check does not apply to this resource type.")
         else:
             if key == "legacyVMNVA":
-                results = [_tag_result(model) for model in model_rows]
+                results = [_prerequisite_result(model, VMSS if kind == POOL else kind, key) for model in model_rows]
             elif kind == POOL:
-                results = [_source_result(model, VMSS, key, backing=True) for model in model_rows]
+                results = [_prerequisite_result(model, VMSS, key, backing=True) for model in model_rows]
             else:
-                results = [_source_result(row, kind, key)]
+                results = [_prerequisite_result(row, kind, key)]
             if kind == POOL:
                 if len(model_rows) > 1:
                     counts = Counter(
@@ -268,7 +289,7 @@ def evaluate(row, definitions):
                                 f"{item['reason']}"
                             )
                 if key not in {"legacyVMNVA", "vmssPlacementModel"}:
-                    results.insert(0, _source_result(row, POOL, key))
+                    results.insert(0, _prerequisite_result(row, POOL, key))
             if unresolved:
                 results.append(_result("Unknown", unresolved))
             value = _combine(results)
@@ -276,8 +297,6 @@ def evaluate(row, definitions):
     row["odcrRequirements"] = requirements
     failed = [value for value in requirements if value["status"] == "Failed"]
     unknown = [value for value in requirements if value["status"] == "Unknown"]
-    row["odcrUnsupportedReasons"] = [value["label"] for value in failed]
-    row["odcrUnknownReasons"] = [value["reason"] or value["label"] for value in unknown]
     row["odcrSupportabilityStatus"] = "Unsupported" if failed else "Unknown" if unknown else "Supported"
 
 

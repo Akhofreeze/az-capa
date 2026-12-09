@@ -210,14 +210,17 @@ For a short migration window, the endpoint may retain `value` as an alias of `ca
 
 ## Resource Graph queries
 
-Run two independent Resource Graph queries in parallel with `ThreadPoolExecutor(max_workers=2)`, following the coverage endpoint pattern. Both queries use the same signed-in user token and effective subscription scope. Only the CRG query applies the location predicate because location is CRG-owned; reservation rows are admitted by matching them to the location-scoped CRG result.
+Run two independent Resource Graph queries in parallel with `ThreadPoolExecutor(max_workers=2)`. Both queries use the same signed-in user token and effective subscription scope. Only the CRG query applies the location predicate because location is CRG-owned; reservation rows are admitted by matching them to the location-scoped CRG result.
 
 The effective subscriptions are sent through Resource Graph's top-level
 `subscriptions` request property. They are not repeated as KQL predicates.
 An explicit empty scope returns no rows without sending a Resource Graph
-request. This differs intentionally from ODCR Coverage, where the VM query is
-scoped but its companion reservation lookup remains unscoped so a VM can
-resolve a capacity reservation shared from another subscription.
+request. This differs intentionally from ODCR Coverage: its VM, Uniform VMSS,
+AKS pool, and VMSS-instance queries use selected subscriptions, but its
+CRG/reservation query has no selected-subscription restriction. Coverage needs
+cross-subscription reservations and other associated-instance demand for its
+backing assessment; see the
+[Coverage inventory contract](odcr-coverage-resource-types.md#inventory-and-evidence-boundaries).
 
 ### Capacity reservation groups
 

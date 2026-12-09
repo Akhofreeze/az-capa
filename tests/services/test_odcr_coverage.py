@@ -1,453 +1,489 @@
-from __future__ import annotations
-
-import unittest
-from types import SimpleNamespace
+from copy import deepcopy
 from unittest.mock import patch
 
-import urllib3
+import pytest
 
 from services.odcr_coverage import (
-    _fetch_reservation_instance_view,
-    apply_odcr_eligibility,
-    apply_physical_zones,
-    build_capacity_reservation_graph_query,
-    build_vm_graph_query,
-    enrich_vm_reservation_lifecycle,
-    filter_vm_reservation_statuses,
-    project_vm_list_row,
-    reconcile_vm_reservations,
-    zone_mapping_pairs,
-    vm_list_metadata,
+    apply_odcr_eligibility, build_capacity_reservation_graph_query,
+    build_vm_graph_query, project_vm_list_row, vm_list_metadata, zone_mapping_pairs,
+)
+from services.odcr_prerequisites import VM, VMSS, POOL
+from services.odcr_protection import (
+    assess_protection, empty_details, validate_protection_contract, GROUP, RESERVATION,
 )
 
-def native_vm(config=None, **overrides):
-    config = {} if config is None else config
+ROOT = "/subscriptions/sub/resourcegroups/rg/providers/"
+G = ROOT + GROUP + "/group"
+R = G + "/capacityreservations/r"
+M = ROOT + VMSS + "/model"
+V = ROOT + VM + "/vm"
+OTHER = ROOT + VM + "/outside"
+
+
+def config(group=G):
+    return {"capacityReservation": {"capacityReservationGroup": {"id": group}}} if group else {}
+
+
+def vm(resource_id=V, **overrides):
     return {
-        "id": "/vm/1", "resourceType": "microsoft.compute/virtualmachines",
-        "vmSize": "Standard_D2s_v5", "location": "eastus",
-        "_prerequisiteSourceUsable": True, "_prerequisiteConfiguration": config,
-        "_prerequisiteKeys": list(config), "_tagEvidenceUsable": True,
-        "hasLegacyVMNVATag": False,
-        "_skuSourceUsable": True,
-        "_skuRecord": {"supportedCapacityReservationTypes": "Targeted"},
+        "id": resource_id, "resourceType": VM, "subscriptionId": "sub", "name": "vm",
+        "resourceGroup": "rg", "location": "eastus", "logicalZones": [],
+        "vmSize": "Standard_Test", "configuration": config(),
+        "_prerequisiteSourceUsable": True, "_prerequisiteConfiguration": {},
+        "_prerequisiteKeys": [], "_tagEvidenceUsable": True, "hasLegacyVMNVATag": False,
+        "_skuSourceUsable": True, "_skuRecord": {"supportedCapacityReservationTypes": "Targeted"},
         **overrides,
     }
 
 
-class VmQueryTests(unittest.TestCase):
-    def test_unfiltered_query_projects_inventory_fields(self):
-        query = build_vm_graph_query()
+def model(resource_id=M, count=3, **overrides):
+    return {
+        "id": resource_id, "name": "model", "resourceType": VMSS, "subscriptionId": "sub",
+        "resourceGroup": "rg", "location": "eastus", "vmSize": "Standard_Test",
+        "logicalZones": [], "desiredInstanceCount": count, "typeDetails": {},
+        "modelConfiguration": {"virtualMachineProfile": config()},
+        **overrides,
+    }
 
-        self.assertIn("resourceType = tolower(type)", query)
-        self.assertIn("subscriptionName", query)
-        self.assertIn("microsoft.resources/subscriptions", query)
-        self.assertNotIn("resourceGroupTags", query)
-        self.assertNotIn("subscriptionTags", query)
-        self.assertNotIn("vmTags", query)
-        self.assertNotIn("microsoft.resources/subscriptions/resourcegroups", query)
-        self.assertIn("logicalZone = tostring(zones[0])", query)
-        self.assertNotIn("deploymentType,", query)
-        self.assertIn("powerState", query)
-        self.assertIn("isVmssFlexible = isnotnull(properties.virtualMachineScaleSet)", query)
-        self.assertIn("azureSpot = properties.priority in~", query)
-        self.assertNotIn("evictionPolicy", query)
-        self.assertIn("dedicatedHostId = tostring(properties.host.id)", query)
-        self.assertIn("isOnDedicatedHost = isnotempty(dedicatedHostId)", query)
-        self.assertIn("availabilitySetId = tostring(properties.availabilitySet.id)", query)
-        self.assertIn("hasAvailabilitySet = isnotempty(availabilitySetId)", query)
-        self.assertIn("proximityPlacementGroupId = tostring(properties.proximityPlacementGroup.id)", query)
-        self.assertIn("hasProximityPlacementGroup = isnotempty(proximityPlacementGroupId)", query)
-        self.assertNotIn("storageProfile.dataDisks", query)
-        self.assertIn("'additionalCapabilities', properties.additionalCapabilities", query)
-        self.assertIn("bag_keys(tags)", query)
-        self.assertIn("'legacyvmnva'", query)
-        self.assertIn("capacityReservationGroupId", query)
-        self.assertNotIn("capacityReservationGroupName", query)
-        self.assertNotIn("matchingCapacityReservationIds", query)
-        self.assertNotIn("capacityreservationgroups/capacityreservations", query)
-        self.assertNotIn("virtualMachinesAssociated", query)
-        self.assertNotIn("reservationStatus = case(", query)
-        self.assertNotIn("| where false", query)
 
-    def test_capacity_reservation_query_projects_zone_mapping_fields(self):
-        query = build_capacity_reservation_graph_query()
+def children(count=3, model_id=M, **overrides):
+    return [vm(model_id + "/virtualmachines/" + str(i), **overrides) for i in range(count)]
 
-        self.assertIn("microsoft.compute/capacityreservationgroups/capacityreservations", query)
-        self.assertIn("capacityReservationGroupName", query)
-        self.assertIn("matchingCapacityReservationId = tolower(id)", query)
-        self.assertIn("reservationSubscriptionId = tolower(subscriptionId)", query)
-        self.assertIn("reservationLocation = tolower(location)", query)
-        self.assertIn("reservationZone = tostring(zones[0])", query)
-        self.assertIn("reservationVmSize = tostring(sku.name)", query)
-        self.assertIn("join kind=leftouter", query)
-        self.assertNotIn("subscriptionId in~", query)
 
-    def test_physical_zone_reconciliation_matches_across_logical_zones(self):
-        group_id = "/subscriptions/cr-sub/resourcegroups/rg/providers/microsoft.compute/capacityreservationgroups/group"
-        vm_rows = [{
-            "id": "/vm/1", "subscriptionId": "vm-sub", "location": "eastus",
-            "logicalZone": "1", "vmSize": "Standard_D2s_v5",
-            "capacityReservationGroupId": group_id.upper(),
-        }]
-        reservation_rows = [
-            {
-                "capacityReservationGroupId": group_id, "capacityReservationGroupName": "group",
-                "matchingCapacityReservationId": "/reservations/zone2",
-                "reservationSubscriptionId": "cr-sub", "reservationLocation": "eastus",
-                "reservationZone": "2", "reservationVmSize": "standard_d2s_v5",
-            },
-            {
-                "capacityReservationGroupId": group_id, "capacityReservationGroupName": "group",
-                "matchingCapacityReservationId": "/reservations/zone1",
-                "reservationSubscriptionId": "cr-sub", "reservationLocation": "eastus",
-                "reservationZone": "1", "reservationVmSize": "Standard_D2s_v5",
-            },
+def reservation(capacity=3, members=None, allocated=None, **overrides):
+    props = {
+        "provisioningState": "Succeeded",
+        "virtualMachinesAssociated": [{"id": i} for i in (members if members is not None else [V])],
+        "instanceView": {"utilizationInfo": {
+            "currentCapacity": capacity,
+            "virtualMachinesAllocated": [{"id": i} for i in (allocated or [])],
+        }},
+    }
+    return {
+        "id": R, "name": "r", "resourceType": RESERVATION, "subscriptionId": "sub",
+        "resourceGroup": "rg", "location": "eastus", "vmSize": "Standard_Test",
+        "logicalZones": [], "sku": {"name": "Standard_Test", "capacity": 3},
+        "properties": props, **overrides,
+    }
+
+
+def inventory(cr=None, **group_overrides):
+    return [{
+        "id": G, "name": "group", "properties": {}, "subscriptionId": "sub",
+        "location": "eastus", **group_overrides,
+    }, cr if cr is not None else reservation()]
+
+
+@pytest.mark.parametrize("q,other,expected,backed", [
+    (3, 0, "protected", 3), (2, 0, "partially_protected", 2),
+    (3, 1, "partially_protected", 2), (1, 1, "not_protected", 0),
+    (0, 0, "not_protected", 0),
+])
+def test_conservative_accounting_uses_all_demand(q, other, expected, backed):
+    row, observed = model(count=1), children()
+    members = [child["id"] for child in observed] + ([OTHER] if other else [])
+    details = assess_protection([row], inventory(reservation(q, members)), observed)
+    assert details["resources"][M]["id"] == M
+    assert row["protection"] == {
+        "status": expected, "reason": row["protection"]["reason"],
+        "currentInstanceCount": 3, "backedInstanceCount": backed,
+    }
+    assert details["resources"][M]["contributions"][R] == {
+        "currentInstanceCount": 3, "otherAssociatedInstanceCount": other,
+        "backedInstanceCount": backed,
+    }
+    assert OTHER not in details["instances"]
+
+
+@pytest.mark.parametrize("capacity,state,expected", [
+    (None, "unavailable", "not_protected"), (0, "available", "not_protected"),
+    (1, "available", "protected"), (-1, "invalid", "unknown"),
+    (True, "invalid", "unknown"), ("1", "invalid", "unknown"),
+    (1.0, "invalid", "unknown"), ({}, "invalid", "unknown"),
+])
+def test_capacity_native_types_and_raw_unavailable_distinction(capacity, state, expected):
+    row, cr = vm(), reservation(capacity)
+    cr["properties"]["provisioningState"] = "Failed"
+    details = assess_protection([row], inventory(cr), [])
+    evidence = details["capacityReservations"][R]
+    assert evidence["currentCapacityState"] == state
+    assert row["protection"]["status"] == expected
+    assert evidence["assessedCapacity"] == (capacity if state == "available" else 0 if state == "unavailable" else None)
+    message = next(i["message"] for i in evidence["issues"] if i["code"] == "operation_state")
+    assert "provisioning state as Failed" in message
+    assert "details of the failed operation" in message
+    if state == "available":
+        assert f"using the {capacity} reserved units Azure currently reports" in message
+    else:
+        assert "has not reported a usable reserved capacity value" in message
+        assert "Capacity backing is assessed using" not in message
+
+
+@pytest.mark.parametrize("configured,current", [(1, 4), (5, 0), (0, 1), (3, 3)])
+def test_quantity_difference_message_reports_both_observed_values(configured, current):
+    row, cr = vm(), reservation(current)
+    cr["sku"]["capacity"] = configured
+    details = assess_protection([row], inventory(cr), [])
+    evidence = details["capacityReservations"][R]
+    messages = [i["message"] for i in evidence["issues"] if i["code"] == "quantity_difference"]
+    if configured == current:
+        assert messages == []
+    else:
+        assert messages == [
+            f"Configured quantity: {configured} units; Azure-reported current capacity: {current} units. "
+            "Capacity backing uses the reported current capacity."
         ]
-        mappings = {
-            ("vm-sub", "eastus"): {"1": "eastus-az2"},
-            ("cr-sub", "eastus"): {"1": "eastus-az1", "2": "eastus-az2"},
-        }
-
-        self.assertEqual(
-            {("vm-sub", "eastus"), ("cr-sub", "eastus")},
-            zone_mapping_pairs(vm_rows, reservation_rows),
-        )
-        apply_physical_zones(vm_rows, reservation_rows, mappings)
-        result = reconcile_vm_reservations(vm_rows, reservation_rows)[0]
-
-        self.assertEqual("eastus-az2", result["physicalZone"])
-        self.assertEqual("group", result["capacityReservationGroupName"])
-        self.assertEqual(["/reservations/zone2"], result["matchingCapacityReservationIds"])
-
-    def test_regional_reconciliation_deduplicates_and_sorts_candidates(self):
-        vm_rows = [{
-            "subscriptionId": "sub", "location": "westus", "logicalZone": None,
-            "vmSize": "Standard_D2s_v5", "capacityReservationGroupId": "/groups/group",
-        }]
-        reservation = {
-            "capacityReservationGroupId": "/groups/group",
-            "capacityReservationGroupName": "group",
-            "reservationSubscriptionId": "sub",
-            "reservationLocation": "westus",
-            "reservationZone": None,
-            "reservationVmSize": "Standard_D2s_v5",
-        }
-        reservation_rows = [
-            {**reservation, "matchingCapacityReservationId": "/reservations/b"},
-            {**reservation, "matchingCapacityReservationId": "/reservations/a"},
-            {**reservation, "matchingCapacityReservationId": "/reservations/a"},
-        ]
-
-        apply_physical_zones(vm_rows, reservation_rows, {})
-        result = reconcile_vm_reservations(vm_rows, reservation_rows)[0]
-
-        self.assertIsNone(result["physicalZone"])
-        self.assertEqual(
-            ["/reservations/a", "/reservations/b"],
-            result["matchingCapacityReservationIds"],
-        )
-
-    def test_missing_zonal_mapping_preserves_broad_candidates(self):
-        vm_rows = [{
-            "subscriptionId": "vm-sub", "location": "eastus", "logicalZone": "1",
-            "vmSize": "Standard_D2s_v5", "capacityReservationGroupId": "/groups/group",
-        }]
-        reservation_rows = [{
-            "capacityReservationGroupId": "/groups/group",
-            "capacityReservationGroupName": "group",
-            "matchingCapacityReservationId": "/reservations/unknown-zone",
-            "reservationSubscriptionId": "cr-sub", "reservationLocation": "eastus",
-            "reservationZone": "3", "reservationVmSize": "Standard_D2s_v5",
-        }]
-
-        apply_physical_zones(vm_rows, reservation_rows, {})
-        result = reconcile_vm_reservations(vm_rows, reservation_rows)[0]
-
-        self.assertIsNone(result["physicalZone"])
-        self.assertEqual(["/reservations/unknown-zone"], result["matchingCapacityReservationIds"])
-
-    def test_filters_are_case_insensitive_deduplicated_and_escaped(self):
-        query = build_vm_graph_query(
-            resource_groups=["rg-a", "rg-b"], locations=["eastus"],
-            deployment_types=["Regional", "Zone 2"], vm_sizes=["Standard_D2s_v5"],
-            vmss_flexible=["true"], reservation_statuses=["Allocated, within capacity"],
-        )
-
-        self.assertNotIn("subscriptionId in~", query)
-        self.assertIn("resourceGroup in~ ('rg-a', 'rg-b')", query)
-        self.assertIn("location in~ ('eastus')", query)
-        self.assertIn("deploymentType in~ ('Regional', 'Zone 2')", query)
-        self.assertIn("vmSize in~ ('Standard_D2s_v5')", query)
-        self.assertIn("isVmssFlexible in (true)", query)
-        self.assertNotIn("reservationStatus in~", query)
-
-    def test_subscription_scope_is_not_encoded_in_query(self):
-        query = build_vm_graph_query()
-        self.assertNotIn("subscriptionId in~", query)
-        self.assertNotIn("| where false", query)
-
-    def test_invalid_enum_filters_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "deploymentType"):
-            build_vm_graph_query(deployment_types=["Zonal 1"])
-        with self.assertRaisesRegex(ValueError, "vmssFlexible"):
-            build_vm_graph_query(vmss_flexible=["Maybe"])
-        with self.assertRaisesRegex(ValueError, "reservationStatus"):
-            build_vm_graph_query(reservation_statuses=["Protected"])
-
-    @patch("services.odcr_coverage._fetch_reservation_instance_view")
-    def test_reservation_lifecycle_is_enriched_from_arm(self, fetch):
-        reservation_id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/capacityReservationGroups/group/capacityReservations/reservation"
-        vm_id = "/subscriptions/sub/resourcegroups/vm-rg/providers/microsoft.compute/virtualmachines/vm1"
-        fetch.return_value = {
-            "name": "reservation", "sku": {"capacity": 2},
-            "properties": {
-                "virtualMachinesAssociated": [{"id": vm_id}],
-                "instanceView": {"utilizationInfo": {"virtualMachinesAllocated": [{"id": vm_id}]}},
-            },
-        }
-        rows = [{
-            "id": vm_id,
-            "capacityReservationGroupId": "/subscriptions/sub/resourcegroups/rg/providers/microsoft.compute/capacityreservationgroups/group",
-            "matchingCapacityReservationIds": [reservation_id],
-        }]
-
-        enriched = enrich_vm_reservation_lifecycle(rows, "token")
-
-        self.assertEqual("Allocated, within capacity", enriched[0]["reservationStatus"])
-        self.assertEqual(2, enriched[0]["reservationCapacity"])
-        self.assertEqual(1, enriched[0]["reservationAllocatedCount"])
-        self.assertEqual(1, enriched[0]["reservationAssociatedCount"])
-        self.assertEqual(reservation_id, enriched[0]["matchingCapacityReservationId"])
-        self.assertEqual("reservation", enriched[0]["matchingCapacityReservationName"])
-        fetch.assert_called_once_with(reservation_id, "token")
-
-    @patch("services.odcr_coverage._fetch_reservation_instance_view")
-    def test_association_selects_one_candidate_across_logical_zones(self, fetch):
-        vm_id = "/subscriptions/vm-sub/resourcegroups/rg/providers/microsoft.compute/virtualmachines/vm1"
-        reservation_ids = ["/reservations/zone1", "/reservations/zone2"]
-        fetch.side_effect = [
-            {
-                "name": "zone1", "sku": {"capacity": 1},
-                "properties": {
-                    "virtualMachinesAssociated": [{"id": vm_id}],
-                    "instanceView": {"utilizationInfo": {"virtualMachinesAllocated": [{"id": vm_id}]}},
-                },
-            },
-            {
-                "name": "zone2", "sku": {"capacity": 1},
-                "properties": {
-                    "virtualMachinesAssociated": [],
-                    "instanceView": {"utilizationInfo": {"virtualMachinesAllocated": []}},
-                },
-            },
-        ]
-        rows = [{
-            "id": vm_id,
-            "capacityReservationGroupId": "/subscriptions/cr-sub/resourcegroups/rg/providers/microsoft.compute/capacityreservationgroups/group",
-            "matchingCapacityReservationIds": reservation_ids,
-        }]
-
-        enriched = enrich_vm_reservation_lifecycle(rows, "token")
-
-        self.assertEqual("/reservations/zone1", enriched[0]["matchingCapacityReservationId"])
-        self.assertEqual("zone1", enriched[0]["matchingCapacityReservationName"])
-        self.assertEqual("Allocated, within capacity", enriched[0]["reservationStatus"])
-
-    def test_reservation_status_filter_runs_after_enrichment(self):
-        rows = [
-            {"id": "vm1", "reservationStatus": "Allocated, within capacity"},
-            {"id": "vm2", "reservationStatus": "Not associated"},
-        ]
-        filtered = filter_vm_reservation_statuses(rows, ["Allocated, within capacity"])
-        self.assertEqual(["vm1"], [row["id"] for row in filtered])
-
-    def test_odcr_eligibility_overrides_status_for_hard_failures(self):
-        rows = [native_vm({"priority": "Spot"}, **{
-            "id": "/vm/1", "vmSize": "Standard_D2s_v5",
-            "reservationStatus": "Allocated, within capacity", "azureSpot": 1,
-            "isOnDedicatedHost": 0, "hasAvailabilitySet": 0,
-            "hasProximityPlacementGroup": 0, "hasUltraDiskStorageAttached": 0,
-            "hasLegacyVMNVATag": True, "capacityReservationSupported": True,
-        })]
-
-        result = apply_odcr_eligibility(rows)[0]
-
-        self.assertEqual("Allocated, within capacity", result["reservationStatus"])
-        self.assertNotIn("reservationLifecycleStatus", result)
-        self.assertEqual([
-            "Not an Azure Spot instance",
-            "Eligible for the ODCR capacity SLA (no LegacyVMNVA tag)",
-        ], result["odcrUnsupportedReasons"])
-        statuses = {item["key"]: item["status"] for item in result["odcrRequirements"]}
-        self.assertEqual("Not applicable", statuses["vmssPlacementModel"])
-        self.assertNotIn("hibernationResume", statuses)
-        self.assertEqual("Passed", statuses["vmSkuSupport"])
-        self.assertEqual("Unsupported", result["odcrSupportabilityStatus"])
-
-    def test_unknown_sku_lookup_sets_explicit_unknown_status(self):
-        rows = [native_vm(**{
-            "id": "/vm/1", "vmSize": "Standard_D2s_v5", "reservationStatus": "Not associated",
-            "azureSpot": False, "isOnDedicatedHost": False, "hasAvailabilitySet": False,
-            "hasProximityPlacementGroup": False, "hasUltraDiskStorageAttached": False,
-            "hasLegacyVMNVATag": False, "capacityReservationSupported": None,
-            "capacityReservationSupportReason": "No regional SKU record was found.",
-            "_skuRecord": None, "_skuLookupReason": "No regional SKU record was found.",
-        })]
-
-        result = apply_odcr_eligibility(rows)[0]
-
-        self.assertEqual("Not associated", result["reservationStatus"])
-        self.assertNotIn("reservationLifecycleStatus", result)
-        self.assertEqual([], result["odcrUnsupportedReasons"])
-        self.assertEqual(["No regional SKU record was found."], result["odcrUnknownReasons"])
-        self.assertEqual("Unknown", result["odcrSupportabilityStatus"])
-
-    def test_vm_list_projection_keeps_all_explicit_requirement_results(self):
-        row = {
-            "resourceType": "microsoft.compute/virtualmachines",
-            "logicalZone": "1", "physicalZone": "2", "deploymentType": "Zone 1",
-            "isVmssFlexible": False,
-            "capacityReservationGroupId": "/capacityReservationGroups/group",
-            "matchingCapacityReservationId": "/capacityReservations/reservation",
-            "matchingCapacityReservationIds": ["/capacityReservations/reservation"],
-            "azureSpot": False, "dedicatedHostId": "", "dedicatedHost": "",
-            "isOnDedicatedHost": False,
-            "availabilitySetId": "/availabilitySets/availability-set-a",
-            "availabilitySet": "availability-set-a", "hasAvailabilitySet": True,
-            "proximityPlacementGroupId": "", "proximityPlacementGroup": "",
-            "hasProximityPlacementGroup": False, "hasUltraDiskStorageAttached": False,
-            "hasLegacyVMNVATag": False, "capacityReservationSupported": None,
-            "capacityReservationSupportReason": "Compute SKU catalog lookup failed: unavailable",
-            "reservationLifecycleStatus": "Not associated",
-            "odcrRequirements": [
-                {"key": "regularPriority", "status": "Passed", "observedValue": "Azure Spot: No"},
-                {
-                    "key": "availabilitySet", "status": "Failed",
-                    "observedValue": "availability-set-a",
-                    "reason": (
-                        "Availability sets aren't supported by ODCR. The VM's update-domain placement "
-                        "is inherited from this availability set and isn't reported as a separate failure."
-                    ),
-                    "resourceId": "/availabilitySets/availability-set-a",
-                },
-                {"key": "vmssPlacementModel", "status": "Not applicable"},
-                {
-                    "key": "vmSkuSupport", "status": "Unknown",
-                    "observedValue": "Standard_D2s_v5 in eastus: Unknown",
-                    "reason": "Compute SKU catalog lookup failed: unavailable",
-                },
-            ],
-            "odcrUnsupportedReasons": ["No availability set"],
-            "odcrUnknownReasons": ["Compute SKU catalog lookup failed: unavailable"],
-        }
-        by_key = {value["key"]: value for value in row["odcrRequirements"]}
-        row["odcrRequirements"] = [
-            by_key.get(definition["key"], {"key": definition["key"], "status": "Passed"})
-            for definition in vm_list_metadata()["odcrRequirements"]["definitions"]
-        ]
-        row["odcrSupportabilityStatus"] = "Unsupported"
-
-        result = project_vm_list_row(row)
-
-        self.assertEqual("/capacityReservationGroups/group", result["capacityReservationGroupId"])
-        self.assertEqual("/capacityReservations/reservation", result["matchingCapacityReservationId"])
-        self.assertEqual(["1"], result["logicalZones"])
-        self.assertEqual(["2"], result["physicalZones"])
-        self.assertIs(False, result["typeDetails"]["isVmssFlexible"])
-        for field in (
-            "deploymentType", "azureSpot", "dedicatedHostId", "dedicatedHost",
-            "isOnDedicatedHost", "availabilitySetId", "availabilitySet", "hasAvailabilitySet",
-            "proximityPlacementGroupId", "proximityPlacementGroup", "hasProximityPlacementGroup",
-            "hasUltraDiskStorageAttached", "hasLegacyVMNVATag", "capacityReservationSupported",
-            "capacityReservationSupportReason", "reservationLifecycleStatus",
-            "matchingCapacityReservationIds", "odcrUnsupportedReasons", "odcrUnknownReasons",
-            "odcrUnsupportedRequirementCodes", "odcrUnknownRequirementCodes",
-            "logicalZone", "physicalZone", "isVmssFlexible",
-        ):
-            self.assertNotIn(field, result)
-        self.assertEqual(9, len(result["odcrRequirements"]))
-        self.assertEqual("Passed", result["odcrRequirements"][0]["status"])
-        self.assertEqual("Azure Spot: No", result["odcrRequirements"][0]["observedValue"])
-        self.assertEqual(
-            [
-                {
-                    "key": "availabilitySet", "status": "Failed",
-                    "observedValue": "availability-set-a",
-                    "resourceId": "/availabilitySets/availability-set-a",
-                },
-                {"key": "vmssPlacementModel", "status": "Not applicable"},
-                {
-                    "key": "vmSkuSupport", "status": "Unknown",
-                    "reason": "Compute SKU catalog lookup failed: unavailable",
-                    "observedValue": "Standard_D2s_v5 in eastus: Unknown",
-                },
-            ],
-            [value for value in result["odcrRequirements"] if value["status"] != "Passed"],
-        )
-
-    def test_regionally_unsupported_sku_is_a_hard_failure(self):
-        rows = [native_vm(**{
-            "id": "/vm/1", "vmSize": "Standard_D16lds_v5", "location": "qatarcentral",
-            "reservationStatus": "Not associated", "azureSpot": False,
-            "isOnDedicatedHost": False, "hasAvailabilitySet": False,
-            "hasProximityPlacementGroup": False, "hasUltraDiskStorageAttached": False,
-            "hasLegacyVMNVATag": False, "capacityReservationSupported": False,
-            "_skuRecord": {"supportedCapacityReservationTypes": "DeferredSpot"},
-        })]
-
-        result = apply_odcr_eligibility(rows)[0]
-        requirement = next(item for item in result["odcrRequirements"] if item["key"] == "vmSkuSupport")
-
-        self.assertEqual("Failed", requirement["status"])
-        self.assertEqual("Not associated", result["reservationStatus"])
-        self.assertEqual(["VM SKU supports ODCR"], result["odcrUnsupportedReasons"])
-
-    def test_odcr_failure_preserves_associated_and_allocated_lifecycle(self):
-        base = native_vm(**{
-            "id": "/vm/1", "vmSize": "Standard_D2s_v5", "azureSpot": False,
-            "isOnDedicatedHost": False, "hasAvailabilitySet": False,
-            "hasProximityPlacementGroup": False, "hasUltraDiskStorageAttached": False,
-            "hasLegacyVMNVATag": True, "capacityReservationSupported": True,
-            "matchingCapacityReservationName": "reservation",
-        })
-        rows = [
-            {**base, "reservationStatus": "Allocated, within capacity", "isCapacityReservationAllocated": True},
-            {**base, "reservationStatus": "Associated, capacity available", "isCapacityReservationAllocated": False},
-        ]
-
-        result = apply_odcr_eligibility(rows)
-
-        self.assertEqual("Allocated, within capacity", result[0]["reservationStatus"])
-        self.assertEqual("Associated, capacity available", result[1]["reservationStatus"])
-        self.assertEqual("Unsupported", result[0]["odcrSupportabilityStatus"])
-        self.assertEqual("Unsupported", result[1]["odcrSupportabilityStatus"])
-
-    @patch("services.odcr_coverage.time.sleep")
-    @patch("services.odcr_coverage._RESERVATION_HTTP.request")
-    def test_reservation_fetch_honors_retry_after(self, request, sleep):
-        request.side_effect = [
-            SimpleNamespace(status=429, headers={"Retry-After": "3"}, data=b"throttled"),
-            SimpleNamespace(status=200, headers={}, data=b'{"sku":{"capacity":1}}'),
-        ]
-
-        result = _fetch_reservation_instance_view("/reservation", "token")
-
-        self.assertEqual(1, result["sku"]["capacity"])
-        sleep.assert_called_once_with(3.0)
-        self.assertEqual(2, request.call_count)
-
-    @patch("services.odcr_coverage.time.sleep")
-    @patch("services.odcr_coverage._RESERVATION_HTTP.request")
-    def test_reservation_fetch_retries_network_error_with_fixed_delay(self, request, sleep):
-        success = SimpleNamespace(status=200, headers={}, data=b'{"sku":{"capacity":1}}')
-        request.side_effect = [urllib3.exceptions.ProtocolError("connection reset"), success]
-
-        result = _fetch_reservation_instance_view("/reservation", "token")
-
-        self.assertEqual(1, result["sku"]["capacity"])
-        sleep.assert_called_once_with(1.0)
-        self.assertEqual(2, request.call_count)
+    assert evidence["assessedCapacity"] == current
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_absent_runtime_capacity_and_missing_membership_use_zero_without_fabrication():
+    row, cr = vm(), reservation()
+    del cr["properties"]["instanceView"]
+    del cr["properties"]["virtualMachinesAssociated"]
+    details = assess_protection([row], inventory(cr), [])
+    evidence = details["capacityReservations"][R]
+    assert row["protection"]["status"] == "not_protected"
+    assert evidence["currentCapacity"] is None and evidence["assessedCapacity"] == 0
+    assert evidence["associatedInstanceIds"] == {"state": "unavailable", "ids": []}
+    assert details["resources"][V]["contributions"][R]["otherAssociatedInstanceCount"] is None
+
+
+@pytest.mark.parametrize("members", [None, "bad", [{"id": V}, {"id": False}]])
+def test_positive_capacity_requires_complete_valid_association_membership(members):
+    row, cr = vm(), reservation()
+    cr["properties"]["virtualMachinesAssociated"] = members
+    details = assess_protection([row], inventory(cr), [])
+    assert row["protection"]["status"] == "unknown"
+    evidence = details["capacityReservations"][R]["associatedInstanceIds"]
+    assert evidence["state"] == ("unavailable" if members is None else "invalid")
+    if isinstance(members, list):
+        assert evidence["ids"] == [V]
+
+
+def test_allocated_associated_contradiction_is_local_and_no_silent_union():
+    rows = [vm(), vm(OTHER, configuration={})]
+    cr = reservation(2, [V, V.upper()], [V.upper(), OTHER])
+    details = assess_protection(rows, inventory(cr), [])
+    assert [row["protection"]["status"] for row in rows] == ["unknown", "not_protected"]
+    assert details["capacityReservations"][R]["associatedInstanceIds"]["ids"] == [V]
+    assert details["capacityReservations"][R]["allocatedInstanceIds"]["ids"] == sorted([V, OTHER])
+    assert any(i["code"] == "allocation_association_conflict" for i in details["resources"][V]["issues"])
+    cr["properties"]["instanceView"]["utilizationInfo"]["currentCapacity"] = 0
+    assess_protection(rows, inventory(cr), [])
+    assert rows[0]["protection"]["status"] == "not_protected"
+
+
+def test_missing_optional_allocation_names_and_failed_state_do_not_gate_positive_capacity():
+    row, cr = vm(), reservation(1)
+    del cr["name"]
+    cr["properties"]["provisioningState"] = "Failed"
+    del cr["properties"]["instanceView"]["utilizationInfo"]["virtualMachinesAllocated"]
+    details = assess_protection([row], inventory(cr), [])
+    assert row["protection"]["status"] == "protected"
+    assert details["capacityReservations"][R]["name"] is None
+    assert details["capacityReservations"][R]["allocatedInstanceIds"]["state"] == "unavailable"
+
+
+@pytest.mark.parametrize("count,observed,status", [
+    (0, 0, "no_current_instances"), (1, 0, "unknown"),
+    (None, 0, "unknown"), (False, 0, "unknown"), ("0", 0, "unknown"),
+])
+def test_empty_inventory_still_requires_readable_zero_configured_models(count, observed, status):
+    row = model(count=count)
+    details = assess_protection([row], [], children(observed))
+    assert row["protection"]["status"] == status
+    assert row["protection"]["currentInstanceCount"] == (0 if status == "no_current_instances" else None)
+    assert len(details["resources"][M]["instanceIds"]["ids"]) == observed
+    assert "desiredInstanceCount" not in repr(details)
+
+
+@pytest.mark.parametrize("configured", [0, 1, 7, None, False, "invalid"])
+def test_nonempty_inventory_uses_observed_instances_not_configured_count(configured):
+    row, observed = model(count=configured), children(3)
+    members = [child["id"] for child in observed]
+    details = assess_protection([row], inventory(reservation(3, members)), observed)
+    assert row["protection"]["status"] == "protected"
+    assert row["protection"]["currentInstanceCount"] == 3
+    assert row["protection"]["backedInstanceCount"] == 3
+    assert details["resources"][M]["instanceIds"]["state"] == "complete"
+    assert not any(issue["code"] == "inventory_conflict" for issue in details["resources"][M]["issues"])
+
+
+def test_nonempty_unassociated_model_is_not_backed_despite_configured_count_mismatch():
+    row = model(count=1, modelConfiguration={"virtualMachineProfile": {}})
+    details = assess_protection([row], [], children(4, configuration={}))
+    assert row["protection"]["status"] == "not_protected"
+    assert row["protection"]["currentInstanceCount"] == 4
+    assert row["protection"]["backedInstanceCount"] == 0
+    assert details["resources"][M]["unmatchedInstanceIds"]["state"] == "complete"
+
+
+@pytest.mark.parametrize("configured", [(2, 1), (0, 7), (None, "invalid")])
+def test_pool_combines_all_models_and_credits_shared_reservation_once(configured):
+    a, b = model(count=configured[0]), model(M + "-b", count=configured[1])
+    observed = children(2) + children(1, M + "-b")
+    pool_id = ROOT + POOL.replace("/agentpools", "/cluster/agentpools") + "/system"
+    row = {
+        "id": pool_id, "resourceType": POOL, "poolConfiguration": {},
+        "_backingVmss": [a, b], "logicalZones": [], "location": "eastus",
+    }
+    cr = reservation(3, [child["id"] for child in observed])
+    details = assess_protection([row], inventory(cr), observed)
+    assert row["configuredAssociation"]["status"] == "not_configured"
+    assert row["protection"]["status"] == "protected"
+    assert row["protection"]["backedInstanceCount"] == 3
+    assert len(details["resources"][pool_id]["contributions"]) == 1
+    assert details["resources"][pool_id]["modelIds"]["ids"] == [M, M + "-b"]
+    assert all(record["ownerResourceId"] == pool_id for record in details["models"].values())
+    assert len(details["capacityReservations"]) == 1
+
+
+def test_pool_with_observed_instances_still_checks_empty_models_for_zero():
+    a, b = model(count=2), model(M + "-b", count=1)
+    observed = children(1, M + "-b")
+    row = {
+        "id": ROOT + "microsoft.containerservice/managedclusters/cluster/agentpools/system",
+        "resourceType": POOL, "poolConfiguration": {}, "_backingVmss": [a, b],
+        "logicalZones": [], "location": "eastus",
+    }
+    reservations = inventory(reservation(1, [observed[0]["id"]]))
+    assess_protection([row], reservations, observed)
+    assert row["protection"]["status"] == "unknown"
+    assert row["protection"]["currentInstanceCount"] is None
+    row["_backingVmss"][0]["desiredInstanceCount"] = 0
+    assess_protection([row], reservations, observed)
+    assert row["protection"]["status"] == "protected"
+    assert row["protection"]["currentInstanceCount"] == 1
+
+
+def test_unresolved_pool_zero_never_means_no_current_instances():
+    pool_id = ROOT + "microsoft.containerservice/managedclusters/cluster/agentpools/system"
+    row = {"id": pool_id, "resourceType": POOL, "poolConfiguration": {"count": 0}, "_backingVmss": []}
+    assess_protection([row], [], [])
+    assert row["protection"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("instance_zone,reservation_zone,mappings,status", [
+    ("1", "2", {("sub", "eastus"): {"1": "physical-a"}, ("cr-sub", "eastus"): {"2": "physical-a"}}, "protected"),
+    ("1", "1", {("sub", "eastus"): {"1": "physical-a"}, ("cr-sub", "eastus"): {"1": "physical-b"}}, "not_protected"),
+    ("1", "1", {}, "unknown"),
+])
+def test_cross_subscription_zones_use_each_owner(instance_zone, reservation_zone, mappings, status):
+    group = G.replace("/sub/", "/cr-sub/")
+    cr = reservation(1, [] if status == "not_protected" else [V],
+                     id=R.replace("/sub/", "/cr-sub/"), logicalZones=[reservation_zone])
+    row = vm(configuration=config(group), logicalZones=[instance_zone])
+    group_record = {"id": group, "properties": {}}
+    details = assess_protection([row], [group_record, cr], [], mappings)
+    assert row["protection"]["status"] == status
+    assert details["capacityReservations"][cr["id"]]["subscriptionId"] == "cr-sub"
+
+
+def test_same_subscription_logical_zones_need_no_physical_mapping():
+    row = vm(logicalZones=["2"])
+    assess_protection([row], inventory(reservation(1, logicalZones=["2"])), [])
+    assert row["protection"]["status"] == "protected"
+    assert row["physicalZones"] is None
+
+
+def test_vmss_child_actual_zone_overrides_parent_configured_zone_without_fallback():
+    row = model(count=1, logicalZones=["1"])
+    observed = children(1, logicalZones=["2"])
+    child_id = observed[0]["id"]
+    cr = reservation(1, [child_id], logicalZones=["2"])
+
+    details = assess_protection([row], inventory(cr), observed)
+
+    assert row["protection"]["status"] == "protected"
+    assert row["protection"]["backedInstanceCount"] == 1
+    assert details["models"][M]["logicalZones"] == ["1"]
+    assert details["instances"][child_id]["logicalZones"] == ["2"]
+    assert details["resources"][M]["matchingReservationIds"]["ids"] == [R]
+
+    row["logicalZones"] = ["2"]
+    observed[0]["logicalZones"] = ["1"]
+    cr["properties"]["virtualMachinesAssociated"] = []
+
+    details = assess_protection([row], inventory(cr), observed)
+
+    assert row["protection"]["status"] == "not_protected"
+    assert row["protection"]["backedInstanceCount"] == 0
+    assert details["resources"][M]["matchingReservationIds"]["ids"] == []
+    assert details["resources"][M]["unmatchedInstanceIds"]["ids"] == [child_id]
+
+
+def test_no_association_requires_no_matching_metadata_and_vm_always_counts_one():
+    row = vm(configuration={}, vmSize=None, location=None, logicalZones=False)
+    details = assess_protection([row], [], [])
+    assert row["protection"]["status"] == "not_protected"
+    assert row["protection"]["currentInstanceCount"] == 1
+    assert details["resources"][V]["unmatchedInstanceIds"]["ids"] == [V]
+    assert details["resources"][V]["modelIds"]["ids"] == []
+
+
+@pytest.mark.parametrize("configuration", [None, False, {"capacityReservation": None},
+                                           {"capacityReservation": {"capacityReservationGroup": {"id": False}}}])
+def test_unusable_effective_configuration_is_unknown_not_confirmed_absence(configuration):
+    row = vm(configuration=configuration)
+    assess_protection([row], inventory(), [])
+    assert row["configuredAssociation"]["status"] == "unknown"
+    assert row["protection"]["status"] == "unknown"
+
+
+def test_known_contributions_survive_unknown_other_reservation():
+    a, b = children(2)
+    b["configuration"] = config(G + "-missing")
+    row = model(count=2)
+    details = assess_protection([row], inventory(reservation(1, [a["id"]])), [a, b])
+    assert row["protection"]["status"] == "unknown"
+    assert row["protection"]["currentInstanceCount"] == 2
+    assert row["protection"]["backedInstanceCount"] is None
+    assert details["resources"][M]["contributions"][R]["backedInstanceCount"] == 1
+    assert details["capacityReservationGroups"][G + "-missing"]["sourceState"] == "unavailable"
+
+
+def test_referenced_unavailable_child_is_not_a_confirmed_match():
+    row = vm()
+    missing = R + "-missing"
+    details = assess_protection([row], inventory(
+        properties={"capacityReservations": [{"id": R}, {"id": missing}]},
+    ), [])
+    assert row["protection"]["status"] == "unknown"
+    assert details["capacityReservations"][missing]["sourceState"] == "unavailable"
+    assert missing not in details["resources"][V]["matchingReservationIds"]["ids"]
+
+
+def test_matching_current_instance_missing_from_positive_membership_is_conflict():
+    row = vm()
+    assess_protection([row], inventory(reservation(1, [OTHER])), [])
+    assert row["protection"]["status"] == "unknown"
+
+
+def test_owned_child_referenced_by_reservation_but_missing_from_inventory_is_unknown():
+    row, observed = model(count=1), children(1)
+    missing = M + "/virtualmachines/missing"
+    details = assess_protection([row], inventory(reservation(2, [observed[0]["id"], missing])), observed)
+    assert row["protection"]["status"] == "unknown"
+    assert row["protection"]["currentInstanceCount"] is None
+    assert details["instances"][missing]["sourceState"] == "unavailable"
+    assert details["models"][M]["instanceIds"]["state"] == "incomplete"
+
+
+@pytest.mark.parametrize("override", [
+    {"configuration": {}}, {"vmSize": "Different"}, {"location": "other"},
+])
+def test_positive_membership_cannot_override_contradictory_native_instance_fields(override):
+    row = vm(**override)
+    assess_protection([row], inventory(reservation(1)), [])
+    assert row["protection"]["status"] == "unknown"
+
+
+def test_competing_matches_cannot_double_credit_or_choose_first():
+    row, a = vm(), reservation(1)
+    b = deepcopy(a)
+    b["id"] += "-b"
+    details = assess_protection([row], [*inventory(a), b], [])
+    assert row["protection"]["status"] == "unknown"
+    assert row["protection"]["backedInstanceCount"] is None
+    assert not details["resources"][V]["contributions"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("vmSize", "Different"), ("configuration", {}),
+    ("location", "other"), ("logicalZones", ["1"]),
+])
+def test_conflicting_duplicates_are_unknown_not_last_wins(field, value):
+    a, b = vm(), vm(**{field: value})
+    rows = [a, b]
+    assess_protection(rows, inventory(reservation(1)), [])
+    assert all(row["protection"]["status"] == "unknown" for row in rows)
+
+
+def test_identical_case_duplicates_and_membership_ids_collapse():
+    row = vm()
+    duplicate = deepcopy(row)
+    duplicate["id"] = V.upper()
+    details = assess_protection([row, duplicate], inventory(reservation(1, [V, V.upper()])), [])
+    assert row["protection"]["status"] == "protected"
+    assert list(details["instances"]) == [V]
+    assert details["capacityReservations"][R]["associatedInstanceIds"]["ids"] == [V]
+
+
+def test_optional_duplicate_context_conflicts_do_not_invalidate_backing():
+    row, a = vm(), reservation(1)
+    b = deepcopy(a)
+    b["properties"]["provisioningState"] = "Failed"
+    b["sku"]["capacity"] = 20
+    del b["properties"]["instanceView"]["utilizationInfo"]["virtualMachinesAllocated"]
+    details = assess_protection([row], [*inventory(a), b], [])
+    assert row["protection"]["status"] == "protected"
+    assert details["capacityReservations"][R]["allocatedInstanceIds"]["state"] == "invalid"
+
+
+def test_duplicate_membership_conflict_is_required_only_for_positive_capacity():
+    row, a = vm(), reservation(0)
+    b = deepcopy(a)
+    b["properties"]["virtualMachinesAssociated"] = [{"id": OTHER}]
+    details = assess_protection([row], [*inventory(a), b], [])
+    assert row["protection"]["status"] == "not_protected"
+    assert details["capacityReservations"][R]["associatedInstanceIds"]["state"] == "invalid"
+    for cr in (a, b):
+        cr["properties"]["instanceView"]["utilizationInfo"]["currentCapacity"] = 1
+    assess_protection([row], [*inventory(a), b], [])
+    assert row["protection"]["status"] == "unknown"
+
+
+def test_duplicate_native_capacity_boolean_is_not_equal_to_integer_one():
+    row, a = vm(), reservation(1)
+    b = deepcopy(a)
+    b["properties"]["instanceView"]["utilizationInfo"]["currentCapacity"] = True
+    details = assess_protection([row], [*inventory(a), b], [])
+    assert row["protection"]["status"] == "unknown"
+    assert details["capacityReservations"][R]["currentCapacityState"] == "invalid"
+
+
+def test_prerequisites_remain_independent_and_projection_has_no_retired_fields():
+    row = vm(hasLegacyVMNVATag=True, powerState="deallocated",
+             reservationStatus="legacy", typeDetails={"desiredInstanceCount": 2})
+    details = assess_protection([row], inventory(reservation(1)), [])
+    apply_odcr_eligibility([row])
+    result = project_vm_list_row(row)
+    assert result["protection"]["status"] == "protected"
+    assert result["odcrSupportabilityStatus"] == "Unsupported"
+    assert len(result["odcrRequirements"]) == 9
+    assert not {"powerState", "reservationStatus", "configuration"} & result.keys()
+    assert "desiredInstanceCount" not in result["typeDetails"]
+    assert "powerState" not in repr(details)
+
+
+def test_query_native_evidence_and_no_lifecycle_filter_or_arm_path():
+    query = build_vm_graph_query(resource_groups=["a'b"], deployment_types=["Zone 2"], vmss_flexible=["false"])
+    assert "resourceGroup in~ ('a''b')" in query
+    assert "vmSize = properties.hardwareProfile.vmSize" in query
+    assert "configuration = properties" in query
+    assert "powerState" not in query
+    reservation_query = build_capacity_reservation_graph_query()
+    assert "sku, properties" in reservation_query
+    assert "join" not in reservation_query
+    assert "id = tolower(id)" in reservation_query
+    with pytest.raises(TypeError):
+        build_vm_graph_query(reservation_statuses=["Not associated"])
+    with pytest.raises(ValueError):
+        build_vm_graph_query(deployment_types=["Zonal"])
+
+
+def test_wire_contract_defects_are_explicit_errors():
+    row = vm()
+    details = assess_protection([row], [], [])
+    del details["resources"][V]
+    with pytest.raises(ValueError, match="details|owner reference"):
+        validate_protection_contract([row], details)
+    assert vm_list_metadata()["schemaVersion"] == 5
+    assert set(empty_details()) == {"resources", "models", "instances", "capacityReservationGroups", "capacityReservations"}
+
+
+def test_zone_lookup_pairs_come_from_owner_ids_and_actual_instances():
+    row = vm(subscriptionId="wrong")
+    child = children(1)[0]
+    child["id"] = child["id"].replace("/sub/", "/child-sub/")
+    assert zone_mapping_pairs([row, child], []) == {("sub", "eastus"), ("child-sub", "eastus")}

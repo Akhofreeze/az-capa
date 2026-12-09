@@ -206,7 +206,8 @@ function createDemoTransport({ loadData, getStorage, referenceTime, storagePrefi
           const value = data.coverage.value.filter(matches).map((row) => ({
             ...row, odcrCoverage: Object.hasOwn(stored, row.id) ? stored[row.id] : row.odcrCoverage,
           }));
-          return json({ count: value.length, metadata: data.coverage.metadata, value });
+          return json({ count: value.length, metadata: data.coverage.metadata,
+            protectionDetails: data.coverage.protectionDetails, value });
         }
         const groups = data.usage.capacityReservationGroups.filter(matches);
         const reservations = data.usage.capacityReservations.filter(matches);

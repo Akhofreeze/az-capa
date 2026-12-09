@@ -2,13 +2,12 @@
 
 ## Status
 
-Current shared frontend architecture, implemented for the ODCR Coverage Report.
-Further report adoption remains incremental. Feature specifications remain
-authoritative for domain calculations, visible content, and feature-specific
-interactions.
+Shared design principles for interactive reporting features in the existing
+Alpine.js application. Feature specifications own domain calculations, API
+contracts, visible content, and feature-specific interactions; implementation
+progress and verification gaps belong in their validation records.
 
-The initial consumer is the [ODCR Coverage Report](../specs/odcr-coverage-report.md). The
-technology choice is recorded in
+The technology choice is recorded in
 [ADR 0001: Interactive reporting stack](../decisions/0001-interactive-reporting-stack.md).
 
 ## Goals
@@ -59,9 +58,9 @@ truth for report selections.
 
 ## Module design
 
-The shared implementation consists of two modules with narrow responsibilities.
-Names below describe contracts; exact filenames may follow the existing
-`web/js/shared` conventions.
+The shared reporting implementation consists of `web/js/shared/report-model.js`
+and `web/js/shared/echarts-adapter.js`, with feature adapters responsible for
+domain behavior.
 
 ### Report model
 
@@ -84,7 +83,7 @@ Its state contains these concepts:
 
 Feature adapters provide pure functions for record normalization, facet
 matching, grouping, and visual aggregation. Shared code must not contain
-ODCR-specific categories or rules.
+feature-specific categories or rules.
 
 The model supports these operations:
 
@@ -192,6 +191,11 @@ Renderer events are translated into semantic actions containing:
 The model applies the action once and emits one resulting revision. Every
 renderer then updates from that same revision. Renderers must not dispatch new
 selection actions while applying model state.
+The ECharts adapter clears transient emphasis before applying each new option.
+Engine hover/highlight state must not survive a projection/filter change after
+the semantic selection has cleared; model-driven slice selections remain intact.
+Feature options also own selection-transition geometry, tooltip bounds and local
+scroll regions; the adapter must not infer domain colors or category visibility.
 
 Shared dimension selections or compound cell selections are feature-level
 compositions of ordinary facet operations. They should be applied as one model
@@ -206,12 +210,22 @@ summary is derived from semantic facet identifiers, uses feature-facing labels,
 and clears the report selection atomically; it does not expose or infer state
 from rendered chart or table labels.
 
-Coverage prerequisites use one feature-owned explicit-result resolver across
-drawers, report populations, issue filters and exports. It validates complete
-results and applicability rather than reconstructing missing checks as Passed.
-Structural Not-applicable checks are excluded from check counts, not from
-canonical resource populations. A null prerequisite domain remains independent
-of a null reservation domain.
+### Source validation and derived-data reuse
+
+Feature adapters validate source contracts before publishing report state.
+All renderers and exports use the same normalized interpretation of that data.
+Where the backend owns an assessment, presentation code consumes it rather than
+independently reimplementing its rules or inventing defaults for missing inputs.
+
+Avoid repeating full source validation during local interactions. When reusing
+derived summaries, tie them to an owned source snapshot and its metadata, and
+invalidate them whenever an input affecting the result changes. Reuse must
+preserve validation, error semantics, and report populations; it must not rely
+on object identity alone when inputs can mutate.
+
+Presentation-only disclosure and local display state must not mutate source
+evidence or report selections. Feature specifications determine whether a
+detail view uses already-loaded data or requires a separate request.
 
 ## Rendering conventions
 
@@ -262,9 +276,26 @@ and filter-reset effects.
 - Ignore stale asynchronous results by associating them with their source-data
   request or model revision.
 
+## Shared resource actions
+
+Reuse shared resource-action and table helpers rather than duplicating popup
+state, placement, clipboard notifications, or keyboard/focus handling in each
+feature. These mechanics belong in `web/js/shared/resources.js`,
+`web/js/shared/tables.js`, and shared control styles.
+
+Features supply action items and decide which fields expose links or copy
+actions. Shared helpers must not infer domain relationships or choose a
+feature's navigation policy. Links opening new tabs use `noopener noreferrer`;
+nested actions must not inadvertently select a row or expand its parent.
+
+Menus preserve their owning dialog's accessibility and focus boundaries.
+Dismiss them when their trigger or records are replaced, without restoring
+focus to stale controls. Report clipboard failures explicitly. Exact labels,
+copy fields, display rules, and feature-specific interactions belong in specs.
+
 ## Loading, empty, and error states
 
-The shared layer distinguishes:
+The shared convention distinguishes:
 
 - Loading: the required input is not yet available.
 - Empty: the applicable population contains no records.
@@ -276,9 +307,9 @@ must not invalidate unrelated visuals when their inputs remain usable. Feature
 specifications provide user-facing messages and decide whether empty state is
 based on the reference, focus, or a visual-specific population.
 
-All report and tabular skeletons follow the shared convention in
-`frontend-loading-states.md`; feature-specific loading animations are not
-introduced.
+All report and tabular skeletons follow the
+[loading-state convention](../specs/frontend-loading-states.md); feature-specific
+loading animations are not introduced.
 
 ## Accessibility
 
@@ -294,6 +325,9 @@ introduced.
   blur, or Escape as defined by the feature.
 - Status changes that are not otherwise apparent are announced through the
   feature's existing accessible status mechanism.
+
+These principles are not an accessibility certification. Each feature's
+validation record tracks its implementation gaps and unverified behavior.
 
 ## Testing strategy
 

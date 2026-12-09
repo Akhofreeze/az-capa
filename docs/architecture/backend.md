@@ -2,7 +2,8 @@
 
 ## Status
 
-Current architecture. Last verified against the repository on 2026-09-15.
+Shared backend design principles for all features. Feature specifications own
+domain rules, API contracts, retrieval budgets, and validation status.
 
 The Python backend uses four application layers plus the Azure Functions adapter.
 
@@ -62,17 +63,20 @@ Services own refresh planning, scope reconciliation, feature rules, report
 projection, and coordination between clients and stores. They do not import
 Azure Functions request or response types.
 
-ODCR inventory reconciliation retains canonical pool identities and explicit
-backing-ownership uncertainty. Configuration prerequisites are evaluated in
-`services/odcr_prerequisites.py`, independently of VM reservation lifecycle
-enrichment. Narrow native ARG evidence stays internal; public projection
-validates nine exhaustive, ordered results and declared applicability. All
-required size/region pairs share the existing stored-catalogue lookup; report
-evaluation neither refreshes the catalogue nor adds Azure retrieval paths.
-At this inventory boundary, known computed prerequisite flags normalize ARG's
-projected integer `0`/`1` encoding to booleans. Native nested configuration
-values remain uncoerced so malformed capabilities cannot become successful
-defaults.
+Keep orchestration separate from domain evaluation so rules can be tested with
+supplied data rather than live external calls. Keep native evidence internal
+and project only the public contract required by consumers.
+
+Normalize documented transport representations at the external-data boundary,
+without coercing malformed native values into successful defaults. Preserve
+distinctions between unavailable, invalid, empty, and zero where they affect
+domain decisions. Query and pagination failures must not become successful
+empty results; producer contract defects must surface explicitly.
+
+Separate presentation filtering from the evidence population needed by domain
+calculations. A filter must not silently discard inputs that the feature's
+contract requires for a correct result. Exact scopes, batching limits, evidence
+rules, and response schemas belong in feature specifications, not here.
 
 ### Storage
 
@@ -81,9 +85,8 @@ storage lifecycle. `storage/table.py` owns the Table service client and common
 Table limits/encoding. `storage/blob.py` owns the Blob service client and
 deterministic snapshot encoding.
 
-Usage and Activity Log checkpoints support both the legacy `Subs` property and
-numbered chunks for subscription scopes that exceed Azure Table string-property
-limits.
+Keep persisted-format compatibility and storage-limit encoding inside stores,
+so callers do not duplicate legacy decoding or persistence-specific rules.
 
 ## Tests
 

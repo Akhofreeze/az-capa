@@ -4,7 +4,8 @@ import pytest
 
 from services.odcr_coverage import apply_odcr_eligibility, project_vm_list_row, vm_list_metadata
 from services.odcr_prerequisites import VM, VMSS, POOL, required_sku_rows
-from services.odcr_resource_inventory import prepare_aggregate_rows, reconcile_aggregate_resources
+from services.odcr_resource_inventory import reconcile_aggregate_resources
+from services.odcr_protection import _deduplicate
 
 
 def vm(config=None, **extra):
@@ -22,7 +23,7 @@ def vm(config=None, **extra):
 
 def model(**extra):
     return {
-        "id": "/model/test", "name": "model", "resourceType": VMSS,
+        "id": "/subscriptions/sub/resourcegroups/nodes/providers/microsoft.compute/virtualmachinescalesets/test", "name": "model", "resourceType": VMSS,
         "subscriptionId": "sub", "resourceGroup": "nodes", "poolName": "system",
         "location": "eastus", "vmSize": "Standard_Test",
         "modelConfiguration": {
@@ -221,9 +222,64 @@ def test_multiple_owned_models_mixed_sizes_and_failure_precedence():
     assert required_sku_rows([vm(), row])[1:] == [row, first, second]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("change,key,status", [
+    ({"modelConfiguration": {"additionalCapabilities": {"ultraSSDEnabled": True}}}, "ultraDisk", "Failed"),
+    ({"modelConfiguration": {"additionalCapabilities": {"ultraSSDEnabled": None}}}, "ultraDisk", "Unknown"),
+    ({"modelConfiguration": {"singlePlacementGroup": True}}, "vmssPlacementModel", "Failed"),
+    ({"hasLegacyVMNVATag": True}, "legacyVMNVA", "Failed"),
+])
+def test_duplicate_model_prerequisites_survive_reconciliation(change, key, status, reverse):
+    first = model(poolName="")
+    second = {**copy.deepcopy(first), **change}
+    sources = [first, second]
+    if reverse:
+        sources.reverse()
+    rows = reconcile_aggregate_resources(sources, [])
+    rows = reconcile_aggregate_resources([first, *rows], [])
+    assert check(rows[0], key)["status"] == status
+    assert len(rows) == 1
+    assert not any(key.startswith("_") for key in project_vm_list_row(rows[0]))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_vm_configuration_and_tag_evidence_cannot_be_discarded(reverse):
+    first = vm()
+    first["id"] = "/subscriptions/sub/resourcegroups/rg/providers/microsoft.compute/virtualmachines/test"
+    second = vm({"priority": "Spot"}, id=first["id"], hasLegacyVMNVATag=True)
+    rows = list(_deduplicate([second, first] if reverse else [first, second]).values())
+    assert check(rows[0], "regularPriority")["status"] == "Failed"
+    assert check(rows[0], "legacyVMNVA")["status"] == "Failed"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_pool_profiles_preserve_desired_configuration(reverse):
+    desired = {
+        "id": "/subscriptions/sub/resourcegroups/clusters/providers/microsoft.containerservice/managedclusters/test",
+        "name": "system", "subscriptionId": "sub", "nodeResourceGroup": "nodes",
+        "poolConfiguration": {"enableUltraSSD": False},
+    }
+    conflicting = {**desired, "poolConfiguration": {"enableUltraSSD": True}}
+    profiles = [conflicting, desired] if reverse else [desired, conflicting]
+    row = reconcile_aggregate_resources([model()], profiles)[0]
+    assert check(row, "ultraDisk")["status"] == "Failed"
+    assert len(row["_backingVmss"]) == 1
+
+
+def test_owned_duplicate_models_count_once_and_enrich_every_required_sku():
+    first = model()
+    second = model(vmSize="Standard_Other", _skuRecord={"supportedCapacityReservationTypes": None})
+    backing = reconcile_aggregate_resources([first, second], [])[0]
+    row = pool([backing, model(id=first["id"] + "-other")])
+    assert {source["vmSize"] for source in required_sku_rows([row])} == {"Standard_Test", "Standard_Other"}
+    result = check(row, "vmSkuSupport")
+    assert result["status"] == "Failed"
+    assert "1 of 2 observed backing models" in result["reason"]
+
+
 def test_no_backing_missing_inputs_and_ambiguity_have_distinct_reasons():
     desired = {
-        "id": "/clusters/test", "name": "system", "subscriptionId": "sub",
+        "id": "/subscriptions/sub/resourcegroups/clusters/providers/microsoft.containerservice/managedclusters/test", "name": "system", "subscriptionId": "sub",
         "nodeResourceGroup": "nodes", "poolConfiguration": {}, "vmSize": "Standard_Test",
         "location": "eastus", "_skuRecord": {"supportedCapacityReservationTypes": "Targeted"},
     }
@@ -233,7 +289,7 @@ def test_no_backing_missing_inputs_and_ambiguity_have_distinct_reasons():
     assert "node resource group is missing" in check(missing, "ultraDisk")["reason"]
     bad_model = model()
     bad_model["modelConfiguration"]["additionalCapabilities"] = {"ultraSSDEnabled": True}
-    ambiguous = reconcile_aggregate_resources([bad_model], [desired, {**desired, "id": "/clusters/other"}])
+    ambiguous = reconcile_aggregate_resources([bad_model], [desired, {**desired, "id": desired["id"] + "-other"}])
     for row in ambiguous:
         assert row["_backingVmss"] == []
         assert check(row, "ultraDisk")["status"] == "Unknown"
@@ -295,15 +351,15 @@ def test_model_counts_preserve_failure_precedence_and_exclude_unresolved_candida
     assert row["odcrSupportabilityStatus"] == "Unsupported"
 
 
-def test_preparation_preserves_evaluation_and_null_reservation_domain():
+def test_projection_preserves_prerequisites_and_removes_retired_fields():
     row = model(typeDetails={"desiredInstanceCount": 0})
     apply_odcr_eligibility([row])
     original = copy.deepcopy(row["odcrRequirements"])
-    prepare_aggregate_rows([row], [], {})
-    assert row["odcrRequirements"] == original
-    assert row["odcrSupportabilityStatus"] == "Supported"
-    assert row["reservationStatus"] is None
-    assert row["reservationAllocatedCount"] is None
+    result = project_vm_list_row(row)
+    assert [item["status"] for item in result["odcrRequirements"]] == [item["status"] for item in original]
+    assert result["odcrSupportabilityStatus"] == "Supported"
+    assert "desiredInstanceCount" not in result["typeDetails"]
+    assert "reservationStatus" not in result
 
 
 @pytest.mark.parametrize("defect", ["missing", "duplicate", "unexpected", "order", "invalid", "applicability", "overall", "resourceType"])

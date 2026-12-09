@@ -13,27 +13,60 @@ function coverageResourceName(row) {
 }
 
 function coverageDeploymentValues(row, mode) {
+  if (!Array.isArray(row.logicalZones)) return ["Unresolved"];
   if (!row.logicalZones.length) return ["Regional"];
   const zones = mode === "physical" ? row.physicalZones : row.logicalZones;
   return zones ? zones.map((zone) => `Zone ${zone}`)
     .sort((left, right) => left.localeCompare(right, undefined, { numeric: true })) : ["Unresolved"];
 }
 
-function coverageCrgWarning(row) {
-  const details = row.typeDetails;
-  if (!details || !Object.hasOwn(details, "backingVmssCapacityReservationGroupId")) return "";
-  const pool = String(row.capacityReservationGroupId || "").trim().toLowerCase();
-  const backing = String(details.backingVmssCapacityReservationGroupId || "").trim().toLowerCase();
-  if (pool === backing) return "";
-  const poolLabel = pool ? row.capacityReservationGroupId.trim() : "None";
-  const backingLabel = backing ? details.backingVmssCapacityReservationGroupId.trim() : "None";
-  return `Capacity Reservation Group configurations differ between AKS node pool and VMSS.\nNode pool CRG: ${poolLabel}\nVMSS CRG: ${backingLabel} (${details.backingVmssName || "VMSS name unavailable"})`;
+function coverageCrgWarning(row, protectionDetails = null) {
+  const resource = protectionDetails?.resources[row.id];
+  if (resource && row.resourceType === COVERAGE_RESOURCE_TYPES[2].value) {
+    const records = coverageConfigurationDifferences(row, protectionDetails);
+    return records.length ? `${coverageConfigurationHeading(row, records)}. Click to see details.` : "";
+  }
+  return "";
+}
+
+function coverageConfigurationDifferences(vm, protectionDetails) {
+  if (!vm) return [];
+  const resource = protectionDetails.resources[vm.id];
+  const differs = (record, reference) => record.sourceState !== "available"
+    || record.configuredAssociation.status === "unknown"
+    || record.capacityReservationGroupId !== reference.capacityReservationGroupId;
+  return [
+    ...resource.modelIds.ids.map((id) => protectionDetails.models[id])
+      .filter((record) => differs(record, vm)).map((record) => ({ ...record, configurationLabel: "Backing VMSS" })),
+    ...resource.instanceIds.ids.map((id) => protectionDetails.instances[id])
+      .filter((record) => {
+        const model = protectionDetails.models[record.modelId];
+        return differs(record, model?.sourceState === "available" && model.configuredAssociation.status !== "unknown" ? model : vm);
+      }).map((record) => ({ ...record, configurationLabel: "Instance" })),
+  ];
+}
+
+function coverageConfigurationHeading(vm, records) {
+  if (vm?.configuredAssociation.status === "unknown"
+      || records.some((record) => record.sourceState !== "available" || record.configuredAssociation.status === "unknown")) {
+    return "CRG configurations differ or are unavailable";
+  }
+  return vm?.resourceType === COVERAGE_RESOURCE_TYPES[2].value
+    && records.some((record) => record.configurationLabel === "Backing VMSS")
+    ? "Node pool and backing VMSS configurations differ" : "CRG configurations differ";
 }
 
 function createVmCoverageFeature() {
   return {
     vms: [],
     vmMetadata: null,
+    protectionDetails: null,
+    backingDetailsVm: null,
+    backingDrawerGroups: [],
+    backingConsumerPages: {},
+    backingConsumersExpanded: {},
+    backingZoneDisplayMode: "logical",
+    _backingReturnFocus: null,
     vmsLoading: false,
     vmsLoaded: false,
     vmLoadDurationMs: null,
@@ -76,7 +109,7 @@ function createVmCoverageFeature() {
         options: COVERAGE_RESOURCE_TYPES, selected: COVERAGE_RESOURCE_TYPES.map((type) => type.value) },
       { key: "vmSize", label: "VM size", searchable: true, showSelectAll: true, options: [], selected: [] },
       { key: "vmssFlexible", label: "VMSS Flexible", searchable: false, showSelectAll: true, options: [], selected: [] },
-      { key: "reservationStatus", label: "Reservation status", searchable: false, showSelectAll: true, options: [], selected: [] },
+      { key: "protection", label: "Capacity backing", clientOnly: true, searchable: false, showSelectAll: true, options: [], selected: [] },
       { key: "odcrCoverageDecision", label: "ODCR coverage", clientOnly: true, searchable: false, showSelectAll: true,
         options: [{ value: "unmarked", label: "Unmarked" }, { value: "required", label: "Required" }, { value: "not_required", label: "Not required" }],
         selected: ["unmarked", "required", "not_required"] },
@@ -86,14 +119,20 @@ function createVmCoverageFeature() {
     ],
     _vmRequests: createLatestRequest(),
     _coverageReportModel: null,
+    _coverageReportMetadata: null,
 
     async loadVms(resetLocalSubscription = false) {
       const request = this._vmRequests.begin();
       const startedAt = performance.now();
+      this.closeCopyMenu(false);
+      this.backingDetailsVm = null;
+      this._backingReturnFocus = null;
+      this.backingDrawerGroups = [];
       this.vmsLoading = true;
       this.vmLoadDurationMs = null;
       this.selectedVmIds = {};
       this.vms = [];
+      this.protectionDetails = null;
       try {
         const data = await requestJson("/api/odcr/coverage", {
           method: "POST",
@@ -102,9 +141,18 @@ function createVmCoverageFeature() {
           signal: request.signal,
         });
         if (!this._vmRequests.isCurrent(request.id)) return;
-        (data.value || []).forEach((row) => coverageReportPrerequisites(row, data.metadata));
-        this.vmMetadata = data.metadata || null;
-        this.vms = data.value || [];
+        const prepared = prepareCoveragePrerequisites(data.value, data.metadata);
+        const details = validateCoverageProtection(data);
+        const freezeDetails = (value) => {
+          if (value && typeof value === "object") {
+            Object.values(value).forEach(freezeDetails);
+            Object.freeze(value);
+          }
+          return value;
+        };
+        this.vmMetadata = prepared.metadata;
+        this.vms = prepared.rows;
+        this.protectionDetails = freezeDetails(details);
         this._coverageReportModel = null;
         this.syncVmBusinessContextFilters();
         if (!this.coverageReportGroupOptions.some((option) => option.key === this.coverageReportGroupBy)) {
@@ -135,18 +183,8 @@ function createVmCoverageFeature() {
       setTableFilterOptions(this.vmFilters, "vmSize", distinctTableOptions(rows, "vmSize"));
       setTableFilterOptions(this.vmFilters, "vmssFlexible", [false, true]
         .map((value) => ({ value, label: value ? "Yes" : "No" })));
-      const reservationStatusOrder = [
-        "Allocated, within capacity",
-        "Associated, capacity available",
-        "Allocated, overallocated",
-        "Associated, capacity fully used",
-        "Associated, no capacity",
-        "Configuration issue",
-        "Not associated",
-      ];
-      setTableFilterOptions(this.vmFilters, "reservationStatus", distinctTableOptions(rows, "reservationStatus").sort(
-        (left, right) => reservationStatusOrder.indexOf(left.value) - reservationStatusOrder.indexOf(right.value)
-      ));
+      setTableFilterOptions(this.vmFilters, "protection", COVERAGE_BACKING_STATUSES
+        .filter((status) => rows.some((row) => row.protection.status === status.value)));
     },
 
     get vmBusinessContextFields() {
@@ -236,7 +274,6 @@ function createVmCoverageFeature() {
         deploymentType: "deploymentType",
         vmSize: "vmSize",
         vmssFlexible: "isVmssFlexible",
-        reservationStatus: "reservationStatus",
       };
       const baseRows = filterTableRows(this.vms, this.vmFilters, (vm, filter) => {
         if (filter.key === "odcrCoverageDecision") {
@@ -254,6 +291,7 @@ function createVmCoverageFeature() {
         if (filter.key === "vmssFlexible") {
           return filter.selected.includes(vm.typeDetails?.isVmssFlexible);
         }
+        if (filter.key === "protection") return filter.selected.includes(coverageBackingStatus(vm).value);
         const value = filter.key === "deploymentType"
           ? this.deploymentFilterValue(vm)
           : vm[filterFields[filter.key]];
@@ -267,7 +305,7 @@ function createVmCoverageFeature() {
           ...coverageDeploymentValues(vm, this.zoneDisplayMode).map((value) =>
             value.startsWith("Zone ") ? `${this.zoneDisplayPrefix} ${value}` : value
           ),
-          vm.matchingCapacityReservationName, vm.reservationStatus, vm.powerState,
+          coverageBackingStatus(vm).label,
           this.odcrCoverageText(vm), vm.odcrCoverage && vm.odcrCoverage.note,
         ]);
 
@@ -280,7 +318,7 @@ function createVmCoverageFeature() {
           : key === "name" ? coverageResourceName(row)
           : key === "deploymentType" ? this.deploymentFilterValue(row)
             : key === "isVmssFlexible" ? row.typeDetails?.isVmssFlexible
-            : key === "desiredInstanceCount" ? row.typeDetails?.desiredInstanceCount
+            : key === "protection" ? COVERAGE_BACKING_STATUSES.findIndex((status) => status.value === row.protection.status)
             : key.startsWith("businessContext:")
               ? this.vmBusinessContextValue(row, key.slice("businessContext:".length))
             : row[key]
@@ -293,7 +331,8 @@ function createVmCoverageFeature() {
     },
 
     syncCoverageReportModel() {
-      if (!this._coverageReportModel) {
+      if (!this._coverageReportModel || this._coverageReportMetadata !== this.vmMetadata) {
+        this._coverageReportMetadata = this.vmMetadata;
         this._coverageReportModel = createReportModel({
           grouping: this.coverageReportGroupBy,
           facetMatchers: createCoverageReportFacetMatchers({
@@ -386,7 +425,7 @@ function createVmCoverageFeature() {
         coverageCategory: "Coverage Category",
         marking: "Coverage Decision Status",
         association: "ODCR Association",
-        reservationStatus: "Reservation Status",
+        protection: "Capacity Backing",
         prerequisiteStatus: "Prerequisite Status",
         prerequisiteIssue: "Prerequisite Issue",
       };
@@ -479,7 +518,6 @@ function createVmCoverageFeature() {
       const sort = this.coverageReportSorts[table];
       const value = (row) => {
         if (sort.key === "label") return row.label;
-        if (table === "coverage" && sort.key === "review") return row.reviewReferenceCount ?? -1;
         if (table === "coverage") return row.assignedPercent ?? -1;
         if (table === "unassociation") return row.unassociatedPercent ?? -1;
         if (table === "marking") return row.markedPercent ?? -1;
@@ -505,6 +543,7 @@ function createVmCoverageFeature() {
     },
 
     updateVmPage() {
+      this.closeCopyMenu(false);
       this.paginatedVms = paginateTableRows(this.filteredVms, this.vmPage, this.vmPageSize);
     },
 
@@ -554,14 +593,14 @@ function createVmCoverageFeature() {
         ["VM size", (vm) => vm.vmSize],
         ["ODCR coverage", (vm) => this.odcrCoverageText(vm)],
         ["Prerequisite status", (vm) => coverageReportPrerequisites(vm, this.vmMetadata).status ?? "Not implemented"],
-        ["Reservation status", (vm) => vm.reservationStatus ?? "Not implemented"],
         ["Capacity reservation group", (vm) => vm.capacityReservationGroupName],
-        ["Capacity reservation", (vm) => vm.matchingCapacityReservationName],
-        ["Allocation", (vm) => vm.reservationAllocatedCount],
-        ["Associated VMs", (vm) => vm.reservationAssociatedCount],
+        ["Capacity backing status", (vm) => coverageBackingStatus(vm).label],
+        ["Capacity backing reason", (vm) => vm.protection.reason],
+        ["Current instances", (vm) => vm.protection.currentInstanceCount],
+        ["Backed instances", (vm) => vm.protection.backedInstanceCount],
+        ["Matching reservation names", (vm) => this.matchingReservations(vm).map((record) => record.name || "").join(";")],
+        ["Matching reservation IDs", (vm) => this.matchingReservations(vm).map((record) => record.id).join(";")],
         ["VMSS Flexible", (vm) => this.vmFlexibleText(vm)],
-        ["Desired instances", (vm) => vm.typeDetails?.desiredInstanceCount],
-        ["Power state", (vm) => vm.powerState],
       ];
       downloadCsv(
         `azure-capacity-resources-${new Date().toISOString().slice(0, 10)}.csv`,
@@ -702,19 +741,12 @@ function createVmCoverageFeature() {
       return this.vmSort.direction === "asc" ? "↑" : "↓";
     },
 
-    vmPowerClass(power) {
-      if (power === null) return "muted";
-      const p = (power || "").toLowerCase();
-      if (p.includes("running")) return "ok";
-      if (p.includes("dealloc") || p.includes("stopp")) return "muted";
-      return "warn";
-    },
-
-    reservationStatusClass(status) {
-      if (status === null) return "muted";
-      if (status === "Allocated, within capacity") return "ok";
-      if (["Associated, capacity available", "Allocated, overallocated"].includes(status)) return "warn";
-      return "err";
+    backingLabel(vm) { return coverageBackingStatus(vm).label; },
+    backingClass(vm) { return coverageBackingStatus(vm).tone; },
+    backingFraction(vm) {
+      return vm.resourceType !== COVERAGE_RESOURCE_TYPES[0].value
+        && !["unknown", "no_current_instances"].includes(vm.protection.status)
+        ? `At least ${vm.protection.backedInstanceCount}/${vm.protection.currentInstanceCount}` : "";
     },
 
     prerequisiteStatusClass(status) {
@@ -755,7 +787,7 @@ function createVmCoverageFeature() {
     },
 
     showCoverageCrgTooltip(vm, element) {
-      const text = coverageCrgWarning(vm);
+      const text = this.coverageCrgWarning(vm);
       this.coverageCrgTooltip = text
         ? { resourceId: vm.id, anchor: element, text, ...this.coverageTooltipPosition(element) }
         : null;
@@ -794,12 +826,6 @@ function createVmCoverageFeature() {
         const hasUnknown = requirements.some((result) => result.status === "Unknown");
         this.odcrGroupOpen = { passed: !hasFailures && !hasUnknown, failed: hasFailures, unknown: !hasFailures && hasUnknown };
       }
-    },
-
-    odcrRequirementCodes(vm, status) {
-      return (coverageReportPrerequisites(vm, this.vmMetadata).requirements || [])
-        .filter((result) => result.status === status)
-        .map((result) => result.key);
     },
 
     odcrRequirementDefinition(code) {
@@ -872,30 +898,315 @@ function createVmCoverageFeature() {
       this.odcrGroupOpen[key] = !this.odcrGroupOpen[key];
     },
 
-    reservationAllocationText(vm) {
-      if (vm.reservationStatus === null) return "Not implemented";
-      if (!vm.matchingCapacityReservationName) return "—";
-      return `${vm.reservationAllocatedCount ?? 0} / ${vm.reservationCapacity ?? 0}`;
-    },
-
     coverageResourceName,
     coverageResourceTypeLabel,
-    coverageCrgWarning,
+    coverageCrgWarning(vm) { return coverageCrgWarning(vm, this.protectionDetails); },
 
-    coverageEvaluationSummary(domain) {
-      const total = this.coverageReportView?.[domain]?.total;
-      return total
-        ? `${total.evaluatedReferenceCount} evaluated / ${total.referenceCount} resources; ${total.notEvaluatedReferenceCount} not evaluated. Rates use evaluated resources; chart slices show all resources.`
-        : "";
+    matchingReservations(vm) {
+      const resource = this.protectionDetails?.resources[vm.id];
+      if (!resource) throw new Error("ODCR protection contract error: missing resource details");
+      return resource.matchingReservationIds.ids.map((id) => this.protectionDetails.capacityReservations[id]);
+    },
+
+    evidenceCount(evidence) {
+      return evidence.state === "complete" ? String(evidence.ids.length)
+        : evidence.state === "unavailable" ? "Unavailable"
+          : `${evidence.state === "invalid" ? "Invalid" : "Incomplete"} (${evidence.ids.length} known)`;
+    },
+
+    backingConsumer(id, reservation = null) {
+      const instance = this.protectionDetails.instances[id];
+      const owner = instance?.ownerResourceId;
+      const parent = this.vms.find((vm) => vm.id === owner && vm.resourceType !== COVERAGE_RESOURCE_TYPES[0].value);
+      const allocated = reservation?.allocatedInstanceIds;
+      const vmssInstance = id.match(/\/virtualmachinescalesets\/([^/]+)\/virtualmachines\/([^/]+)$/i);
+      const inferredName = vmssInstance ? `${vmssInstance[1]} / ${vmssInstance[2]}` : id.split("/").at(-1);
+      return {
+        id, name: instance?.name || inferredName, parent,
+        ownershipUnknown: !instance && Boolean(vmssInstance),
+        inventoryWarning: instance ? "" : "This instance is associated with this reservation but is not in the collected app inventory. Its name is derived from the resource ID; additional ownership details are unknown.",
+        model: this.protectionDetails.models[instance?.modelId],
+        allocation: !reservation ? "" : allocated.ids.includes(id) ? "Allocated"
+          : allocated.state === "complete" ? "Not allocated" : "Allocation unavailable",
+      };
+    },
+
+    backingCopyItems(record, model = null) {
+      const pool = record.resourceType === COVERAGE_RESOURCE_TYPES[2].value;
+      const items = resourceCopyItems(record, pool ? "pool" : "resource");
+      if (pool && model) items.push(...resourceCopyItems(model, "VMSS"));
+      return items;
+    },
+
+    openBackingCopyMenu(record, trigger, model = null) {
+      this.openCopyMenu(this.backingCopyItems(record, model), trigger);
+    },
+
+    backingLocationDisplay(record) {
+      return locationDisplay(record.locationDisplayName ? record
+        : this.vms.find((row) => row.location === record.location && row.locationDisplayName) || record);
+    },
+
+    backingDeploymentDisplay(record) {
+      if (this.backingZoneDisplayMode === "physical" && record.logicalZones?.length
+          && (!Array.isArray(record.physicalZones)
+            || record.physicalZones.length !== record.logicalZones.length
+            || record.physicalZones.some((zone) => typeof zone !== "string" || !zone.trim()))) {
+        return "Unresolved";
+      }
+      const values = coverageDeploymentValues(record, this.backingZoneDisplayMode);
+      return values[0].startsWith("Zone ")
+        ? `${this.backingZoneDisplayMode === "physical" ? "Phy" : "Log"} ${values.join(", ")}`
+        : values.join(", ");
+    },
+
+    backingGroupName(id) {
+      return id ? this.protectionDetails.capacityReservationGroups[id].name || id : "None";
+    },
+
+    backingConfigurationDifferences() {
+      return coverageConfigurationDifferences(this.backingDetailsVm, this.protectionDetails);
+    },
+
+    backingConfigurationHeading() {
+      return coverageConfigurationHeading(this.backingDetailsVm, this.backingConfigurationDifferences());
+    },
+
+    backingResourceIssues() {
+      const vm = this.backingDetailsVm;
+      if (!vm) return [];
+      const resource = this.protectionDetails.resources[vm.id];
+      const represented = new Set(this.backingConfigurationDifferences().map((record) => record.id));
+      for (const id of resource.instanceIds.ids) {
+        const instance = this.protectionDetails.instances[id];
+        const model = this.protectionDetails.models[instance.modelId];
+        if (model && represented.has(model.id) && instance.sourceState === "available"
+            && instance.configuredAssociation.status !== "unknown"
+            && instance.capacityReservationGroupId === model.capacityReservationGroupId) represented.add(id);
+      }
+      return resource.issues.filter((issue) =>
+        !["configuration_difference", "model_configuration_difference"].includes(issue.code)
+        || !issue.relatedIds.some((id) => represented.has(id)));
+    },
+
+    backingModelDiagnostics() {
+      if (!this.backingDetailsVm) return [];
+      return this.protectionDetails.resources[this.backingDetailsVm.id].modelIds.ids
+        .map((id) => this.protectionDetails.models[id]).filter((record) => record.issues.length);
+    },
+
+    backingReservationIssues(reservation) {
+      return reservation.issues.filter((issue) => !(reservation.allocatedInstanceIds.state === "unavailable"
+        && issue.field === "allocatedInstanceIds"
+        && ["unavailable_collection", "allocation_unavailable"].includes(issue.code)));
+    },
+
+    backingUnresolvedReservations(group) {
+      if (!this.backingDetailsVm) return [];
+      const resource = this.protectionDetails.resources[this.backingDetailsVm.id];
+      const related = new Set([this.backingDetailsVm.id, ...resource.modelIds.ids, ...resource.instanceIds.ids]);
+      const referenced = new Set(resource.issues.flatMap((issue) => issue.relatedIds));
+      const matchingUnavailable = resource.issues.some((issue) => issue.code === "matching_unavailable");
+      return group.reservationIds.ids.filter((id) => !group.reservations.some((record) => record.id === id))
+        .map((id) => this.protectionDetails.capacityReservations[id])
+        .filter((record) => record.sourceState !== "available" || referenced.has(record.id)
+          || record.issues.some((issue) => issue.relatedIds.some((id) => related.has(id)))
+          || matchingUnavailable && record.issues.some((issue) =>
+            ["vmSize", "location", "logicalZones", "physicalZones"].includes(issue.field)));
+    },
+
+    backingNextSteps() {
+      const vm = this.backingDetailsVm;
+      if (!vm || !["not_protected", "partially_protected"].includes(vm.protection.status)) return [];
+      const resource = this.protectionDetails.resources[vm.id];
+      const steps = [];
+      const failed = (coverageReportPrerequisites(vm, this.vmMetadata).requirements || [])
+        .filter((result) => result.status === "Failed");
+      if (failed.length) steps.push({
+        key: "prerequisites",
+        text: "Fix prerequisite gaps: " + failed.map((result) => this.odcrRequirementDefinition(result.key).label).join("; ") + ".",
+      });
+      const differences = this.backingConfigurationDifferences();
+      if (differences.some((record) => record.configurationLabel === "Backing VMSS"
+          && record.sourceState === "available" && record.configuredAssociation.status !== "unknown")
+          && vm.configuredAssociation.status !== "unknown") {
+        steps.push({ key: "configuration", text: "Align resource and backing VMSS CRG configurations." });
+      }
+      if (resource.instanceIds.state !== "complete" || resource.matchingReservationIds.state !== "complete") return steps;
+      const instances = resource.instanceIds.ids.map((id) => this.protectionDetails.instances[id]);
+      const knownPlacement = (record) => record.sourceState === "available" && record.location && record.vmSize
+        && Array.isArray(record.logicalZones) && record.logicalZones.length <= 1
+        && record.logicalZones.every((zone) => typeof zone === "string" && zone.trim());
+      if (vm.configuredAssociation.status === "not_configured" && instances.length
+          && instances.every((record) => knownPlacement(record) && record.location === vm.location
+            && record.subscriptionId === vm.subscriptionId && record.configuredAssociation.status === "not_configured")) {
+        const zonal = instances.some((record) => record.logicalZones.length);
+        const placements = [...new Set(instances.map((record) => this.backingDeploymentDisplay(record)))];
+        if ((!zonal || instances.every((record) => record.logicalZones.length)) && !placements.includes("Unresolved")) {
+          steps.push({ key: "association", text: `Assign this resource to a ${zonal ? "zonal" : "regional"} CRG in ${this.backingLocationDisplay(vm)}`
+            + (zonal ? ` (${placements.join(", ")})` : "") + "." });
+        }
+      }
+      for (const group of this.backingDrawerGroups) {
+        if (group.sourceState !== "available" || group.reservationIds.state !== "complete") continue;
+        for (const reservation of group.reservations) {
+          const contribution = reservation.contribution;
+          if (reservation.sourceState !== "available" || reservation.currentCapacityState !== "available"
+              || reservation.associatedInstanceIds.state !== "complete"
+              || reservation.additionalAllocatedIds.length
+              || ![contribution.currentInstanceCount, contribution.otherAssociatedInstanceCount,
+                contribution.backedInstanceCount, reservation.configuredCapacity].every(Number.isSafeInteger)
+              || contribution.backedInstanceCount >= contribution.currentInstanceCount) continue;
+          const target = contribution.currentInstanceCount + contribution.otherAssociatedInstanceCount;
+          if (!Number.isSafeInteger(target) || target <= reservation.currentCapacity) continue;
+          const increase = reservation.configuredCapacity < target;
+          steps.push({
+            key: reservation.id, record: reservation,
+            text: increase ? "Increase configured capacity on" : "Check provisioning and reported capacity for",
+            detail: increase ? `from ${reservation.configuredCapacity} to ${target} ${target === 1 ? "instance" : "instances"}.`
+              : `${target} needed; ${reservation.currentCapacity} reported reserved.`,
+          });
+        }
+      }
+      if (resource.unmatchedInstanceIds.state !== "complete") return steps;
+      const missing = new Map();
+      for (const id of resource.unmatchedInstanceIds.ids) {
+        const instance = this.protectionDetails.instances[id];
+        const group = this.protectionDetails.capacityReservationGroups[instance.capacityReservationGroupId];
+        if (!knownPlacement(instance) || instance.configuredAssociation.status !== "configured"
+            || !group || group.sourceState !== "available" || group.reservationIds.state !== "complete"
+            || group.subscriptionId !== instance.subscriptionId || group.location !== instance.location
+            || !Array.isArray(group.logicalZones)
+            || Boolean(group.logicalZones.length) !== Boolean(instance.logicalZones.length)
+            || instance.logicalZones.some((zone) => !group.logicalZones.includes(zone))
+            || this.backingDeploymentDisplay(instance) === "Unresolved") continue;
+        const key = JSON.stringify([group.id, instance.vmSize, instance.location, instance.logicalZones]);
+        if (!missing.has(key)) missing.set(key, { key, record: group, instance, count: 0 });
+        missing.get(key).count++;
+      }
+      for (const item of missing.values()) steps.push({
+        key: item.key, record: item.record,
+        text: `Create a capacity reservation for ${item.count} ${item.count === 1 ? "instance" : "instances"} of ${item.instance.vmSize}`
+          + ` in ${this.backingLocationDisplay(item.instance)}`
+          + (item.record.logicalZones.length ? ` (${this.backingDeploymentDisplay(item.instance)})` : "") + " in",
+      });
+      return steps;
+    },
+
+    backingLooseInstanceLists() {
+      if (!this.backingDetailsVm) return [];
+      const resource = this.protectionDetails.resources[this.backingDetailsVm.id];
+      const listed = new Set(this.backingDrawerGroups.flatMap((group) => group.reservations.flatMap((record) => record.own)));
+      const unmatched = resource.unmatchedInstanceIds;
+      const remaining = resource.instanceIds.ids.filter((id) => !listed.has(id) && !unmatched.ids.includes(id));
+      return [
+        { key: "unmatched", label: "Instances without matching reserved capacity", evidence: unmatched },
+        { key: "current", label: "Other current instances", evidence: { state: resource.instanceIds.state, ids: remaining } },
+      ].filter((list) => list.evidence.state !== "complete" || list.evidence.ids.length);
+    },
+
+    backingAssociatedCount(reservation, kind) {
+      if (kind === "total") return this.evidenceCount(reservation.associatedInstanceIds);
+      if (reservation.instanceInventoryState !== "complete") {
+        return reservation.instanceInventoryState === "invalid" ? "Invalid" : "Unavailable";
+      }
+      return this.evidenceCount({ state: reservation.associatedInstanceIds.state, ids: reservation[kind] });
+    },
+
+    backingVisibleConsumers(ids, key) {
+      return this.backingConsumersExpanded[key] ? ids : ids.slice(0, 10);
+    },
+
+    backingReservationConsumers(reservation) {
+      const other = this.backingVisibleConsumers(reservation.other, reservation.id);
+      return [
+        ...reservation.own.map((id) => ({ id, isOwn: true })),
+        ...other.map((id) => ({ id, isOwn: false })),
+      ];
+    },
+
+    toggleBackingConsumers(key) {
+      this.closeCopyMenu(false);
+      this.backingConsumersExpanded = {
+        ...this.backingConsumersExpanded, [key]: !this.backingConsumersExpanded[key],
+      };
+    },
+
+    openBackingDetails(vm, trigger = null) {
+      this.closeCopyMenu(false);
+      const resource = this.protectionDetails?.resources[vm.id];
+      if (!resource) throw new Error("ODCR protection contract error: missing resource details");
+      const owned = new Set(resource.instanceIds.ids);
+      const groups = new Map();
+      for (const reservation of this.matchingReservations(vm)) {
+        const groupId = reservation.capacityReservationGroupId;
+        if (!groups.has(groupId)) groups.set(groupId, {
+          ...this.protectionDetails.capacityReservationGroups[groupId], reservations: [],
+        });
+        const associated = new Set(reservation.associatedInstanceIds.ids);
+        groups.get(groupId).reservations.push({
+          ...reservation, contribution: resource.contributions[reservation.id],
+          instanceInventoryState: resource.instanceIds.state,
+          showAllocationContext: reservation.allocatedInstanceIds.state !== "complete"
+            && !(reservation.allocatedInstanceIds.state === "unavailable" && reservation.associatedInstanceIds.ids.length),
+          own: reservation.associatedInstanceIds.ids.filter((id) => owned.has(id)),
+          other: reservation.associatedInstanceIds.ids.filter((id) => !owned.has(id)),
+          additionalAllocatedIds: reservation.allocatedInstanceIds.ids.filter((id) => !associated.has(id)),
+        });
+      }
+      const relatedGroupIds = [vm.capacityReservationGroupId,
+        ...resource.instanceIds.ids.map((id) => this.protectionDetails.instances[id].capacityReservationGroupId),
+        ...resource.modelIds.ids.map((id) => this.protectionDetails.models[id].capacityReservationGroupId)];
+      for (const id of relatedGroupIds.filter(Boolean)) {
+        if (!groups.has(id)) groups.set(id, {
+          ...this.protectionDetails.capacityReservationGroups[id], reservations: [],
+        });
+      }
+      this.backingDrawerGroups = [...groups.values()];
+      this.backingConsumerPages = {};
+      this.backingConsumersExpanded = {};
+      this.backingZoneDisplayMode = this.zoneDisplayMode;
+      this._backingReturnFocus = trigger;
+      this.backingDetailsVm = vm;
+      if (this.$nextTick) this.$nextTick(() => this.$refs.backingClose?.focus());
+    },
+
+    closeBackingDetails() {
+      this.closeCopyMenu(false);
+      this.backingDetailsVm = null;
+      this.backingDrawerGroups = [];
+      this._backingReturnFocus?.focus();
+      this._backingReturnFocus = null;
+    },
+
+    backingDrawerKeydown(event) {
+      if (this.copyMenuKeydown(event)) return;
+      if (event.key !== "Tab") return;
+      const controls = [...event.currentTarget.querySelectorAll(
+        'button:not([disabled]), a[href], summary, [tabindex="0"]'
+      )].filter((element) => element.getClientRects().length);
+      const first = controls[0], last = controls.at(-1);
+      if (event.shiftKey && event.target === first || !event.shiftKey && event.target === last) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+    },
+
+    backingConsumersPage(ids, key) {
+      const page = this.backingConsumerPages[key] || 1;
+      return ids.slice((page - 1) * 25, page * 25);
+    },
+
+    changeBackingConsumersPage(key, change, count) {
+      this.closeCopyMenu(false);
+      const page = this.backingConsumerPages[key] || 1;
+      this.backingConsumerPages = { ...this.backingConsumerPages,
+        [key]: Math.max(1, Math.min(Math.ceil(count / 25), page + change)) };
     },
 
     vmFlexibleText(vm) {
       const value = vm.typeDetails?.isVmssFlexible;
       return value === true ? "Yes" : value === false ? "No" : "Not applicable";
-    },
-
-    resourcePortalUrl(id) {
-      return `https://portal.azure.com/#resource${id}`;
     },
 
     vmLoadDurationText() {

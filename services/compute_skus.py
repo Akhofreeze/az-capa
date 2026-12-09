@@ -361,7 +361,7 @@ class ComputeSkuPipeline:
         }
 
     def enrich_vm_rows(self, rows: list[dict]) -> list[dict]:
-        """Attach raw regional SKU records and legacy ODCR boolean enrichment."""
+        """Attach raw regional SKU records and explicit lookup diagnostics."""
         pairs = {
             (str(row.get("vmSize") or ""), str(row.get("location") or ""))
             for row in rows
@@ -379,36 +379,24 @@ class ComputeSkuPipeline:
             sku_name = str(row.get("vmSize") or "").strip()
             location = str(row.get("location") or "").strip().lower()
             pair = (sku_name.lower(), location)
-            row["capacityReservationSupported"] = None
-            row["capacityReservationSupportReason"] = None
             row["_skuRecord"] = None
             row["_skuLookupReason"] = None
             if not sku_name or not location:
                 missing = "VM size" if not sku_name else "location"
-                row["capacityReservationSupportReason"] = (
+                row["_skuLookupReason"] = (
                     f"The VM inventory does not contain a {missing} for this lookup."
                 )
-                row["_skuLookupReason"] = row["capacityReservationSupportReason"]
                 continue
             if pair in errors:
-                row["capacityReservationSupportReason"] = errors[pair]
                 row["_skuLookupReason"] = errors[pair]
                 continue
             match = matches.get(pair)
             if match is None:
-                row["capacityReservationSupportReason"] = (
+                row["_skuLookupReason"] = (
                     f"No Compute SKU catalog record was found for {sku_name} in {location}."
                 )
-                row["_skuLookupReason"] = row["capacityReservationSupportReason"]
                 continue
             row["_skuRecord"] = match
-            supported = match.get("capacityReservationSupported")
-            if supported is None:
-                row["capacityReservationSupportReason"] = (
-                    f"The Compute SKU catalog does not report ODCR support for {sku_name} in {location}."
-                )
-                continue
-            row["capacityReservationSupported"] = supported
         return rows
 
     def flush_delete_storage(self, _input: dict) -> dict:

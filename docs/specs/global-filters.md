@@ -139,8 +139,8 @@ query, so it does not accept Global Filter dimensions. Its
 against App Scope and a caller-token Resource Graph lookup before reading
 stored history. The UI can open it only from the already-filtered VM inventory.
 
-Legacy Coverage GET query filters remain supported. A blank legacy query value
-is unrestricted for compatibility.
+Coverage also accepts GET requests with query-string filters. A blank query
+value is unrestricted.
 
 ## Catalogue Contract
 
@@ -240,10 +240,14 @@ The backend identity resolves application scope and reads application-owned
 snapshots. The signed-in user identity supplies Resource Graph visibility. A
 missing user identity never falls back to Managed Identity.
 
-Coverage VM inventory and both Usage inventory queries send the effective
-Global Filter subscriptions through Resource Graph's built-in request scope.
-Coverage's companion capacity-reservation lookup remains unscoped so
-cross-subscription shared reservations can be reconciled with scoped VMs.
+Coverage's VM, Uniform VMSS, AKS pool, and VMSS-instance queries send the
+effective Global Filter subscriptions through Resource Graph's built-in request
+scope. Its CRG/reservation query has no selected-subscription restriction, so
+cross-subscription reservations and demand from other associated instances remain
+available to the backing assessment. Other row filters apply after ownership
+reconciliation and assessment; see the
+[Coverage inventory contract](odcr-coverage-resource-types.md#inventory-and-evidence-boundaries).
+Both Usage inventory queries use the effective subscription scope.
 
 Invalid filters return `400 invalid_filter`; missing authentication returns
 `401`; scope or catalogue failures return fail-closed `502` responses. Browser
@@ -253,11 +257,9 @@ loaders abort preceding requests and ignore stale responses by request sequence.
 
 - Retained criteria do not roam across browsers or devices and do not update
   other open tabs until those tabs reload.
-- There is no dedicated Clear All action; users disable selectors and Save.
-- If an applied Context field is deleted, backend matching remains fail-closed,
-  and the current card has no unavailable-field recovery row. Retention
-  preserves the stale criterion until the user saves different criteria or
-  clears browser site data.
+- The card has no recovery row for unavailable Context fields. Backend matching
+  fails closed until the user changes the criteria or startup restoration
+  removes unavailable fields after successfully loading the catalogue.
 - Catalogue option counts do not cascade as other draft dimensions change.
 
 ## Verification

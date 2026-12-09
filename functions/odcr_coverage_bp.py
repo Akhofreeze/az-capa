@@ -19,26 +19,16 @@ from core import identity
 from services.app_scope import resolve_app_scope
 from . import _authorization as authorization
 from ._app_scope_http import app_scope_error_response
-from services import compute_skus, odcr_coverage_decisions, request_dimensions, zone_mapping
+from services import odcr_coverage_decisions, request_dimensions
 from services.feature_activation import ODCR
-from services.subscription_context import enrich_rows_with_business_context
-from services.odcr_resource_inventory import (
-    load_coverage_inventory, prepare_aggregate_rows, filter_aggregate_rows,
-)
-from services.odcr_prerequisites import required_sku_rows
 from services.odcr_coverage_decisions import parse_decision_change, subscription_id_from_resource_id
 from clients.resource_graph import get_subscription_inventory
 from services.odcr_coverage import (
-    apply_physical_zones,
-    apply_odcr_eligibility,
     build_vm_graph_query,
-    enrich_vm_reservation_lifecycle,
-    filter_vm_reservation_statuses,
-    project_vm_list_row,
-    reconcile_vm_reservations,
+    build_coverage_report,
     vm_list_metadata,
-    zone_mapping_pairs,
 )
+from services.odcr_protection import empty_details
 
 bp = df.Blueprint()
 
@@ -72,13 +62,12 @@ def _vm_request_filters(req: func.HttpRequest) -> dict[str, list[str] | None]:
             "deploymentType": None,
             "vmSize": None,
             "vmssFlexible": None,
-            "reservationStatus": None,
         }
     filters = {
         name: _query_values(req, name)
         for name in (
             "subscriptionId", "location", "resourceGroup", "deploymentType",
-            "vmSize", "vmssFlexible", "reservationStatus",
+            "vmSize", "vmssFlexible",
         )
     }
     filters["contextFilters"] = []
@@ -191,7 +180,6 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
 
     try:
         filters = _vm_request_filters(req)
-        reservation_statuses = filters["reservationStatus"]
         requested_subscriptions = filters["subscriptionId"]
         requested_locations = filters["location"]
         requested_context = filters["contextFilters"]
@@ -205,7 +193,6 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
             deployment_types=deployment_types,
             vm_sizes=vm_sizes,
             vmss_flexible=vmss_flexible,
-            reservation_statuses=reservation_statuses,
         )
     except ValueError as exc:
         return func.HttpResponse(
@@ -251,80 +238,18 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
                 "count": 0,
                 "metadata": metadata,
                 "value": [],
+                "protectionDetails": empty_details(),
             }),
             mimetype="application/json",
         )
 
-    query = build_vm_graph_query(
-        resource_groups=resource_groups,
-        locations=effective_locations,
-        deployment_types=deployment_types,
-        vm_sizes=vm_sizes,
-        vmss_flexible=vmss_flexible,
-        reservation_statuses=reservation_statuses,
-    )
     try:
         token = time_stage("user_token", who.get_token)
-        rows, reservation_rows, aggregate_rows, graph_timings = load_coverage_inventory(
-            query, token, effective_subscriptions,
+        filters["location"] = effective_locations
+        report, graph_timings = build_coverage_report(
+            token, effective_subscriptions, filters=filters, dimensions=dimensions,
         )
         timings.update(graph_timings)
-        pairs = zone_mapping_pairs([*rows, *aggregate_rows], reservation_rows)
-        mappings = time_stage(
-            "zone_mapping_lookup",
-            lambda: zone_mapping.pipeline.get_mappings(pairs),
-        )
-        time_stage(
-            "physical_zone_enrichment",
-            lambda: apply_physical_zones(rows, reservation_rows, mappings),
-        )
-        rows = time_stage(
-            "resource_graph_reconcile",
-            lambda: reconcile_vm_reservations(rows, reservation_rows),
-        )
-        vm_count = len(rows)
-        reservation_count = len({
-            reservation_id
-            for row in rows
-            for reservation_id in (row.get("matchingCapacityReservationIds") or [])
-            if reservation_id
-        })
-        rows = time_stage(
-            "reservation_instance_views",
-            lambda: enrich_vm_reservation_lifecycle(rows, token),
-        )
-        rows = time_stage(
-            "reservation_status_filter",
-            lambda: filter_vm_reservation_statuses(rows, reservation_statuses),
-        )
-        prepare_aggregate_rows(aggregate_rows, reservation_rows, mappings)
-        aggregate_rows = filter_aggregate_rows(
-            aggregate_rows, resource_groups=resource_groups, locations=effective_locations,
-            deployment_types=deployment_types, vm_sizes=vm_sizes,
-            vmss_flexible=vmss_flexible, reservation_statuses=reservation_statuses,
-        )
-        rows.extend(aggregate_rows)
-        time_stage(
-            "compute_sku_lookup",
-            lambda: compute_skus.pipeline.enrich_vm_rows(required_sku_rows(rows)),
-        )
-        rows = time_stage("odcr_eligibility", lambda: apply_odcr_eligibility(rows))
-        subscriptions = {row.get("subscriptionId") for row in rows if row.get("subscriptionId")}
-        coverage_by_id = time_stage(
-            "coverage_table_lookup",
-            lambda: odcr_coverage_decisions.get_for_subscriptions(subscriptions),
-        )
-
-        def attach_coverage() -> None:
-            for row in rows:
-                row["odcrCoverage"] = coverage_by_id.get(str(row.get("id") or "").lower())
-
-        time_stage("coverage_join", attach_coverage)
-        time_stage(
-            "request_dimensions_enrichment",
-            lambda: dimensions.enrich_rows(rows),
-        )
-        response_rows = [project_vm_list_row(row) for row in rows]
     except Exception as exc:  # noqa: BLE001 — surfaced to the UI as an error
         logging.exception("VM list query failed (identity source=%s)", who.source)
         return func.HttpResponse(
@@ -333,21 +258,15 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
             mimetype="application/json",
         )
 
-    response_metadata = vm_list_metadata()
-    response_metadata.update(dimensions.metadata())
     body = time_stage(
         "json_serialization",
-        lambda: json.dumps({
-            "count": len(response_rows),
-            "metadata": response_metadata,
-            "value": response_rows,
-        }),
+        lambda: json.dumps(report),
     )
     timings["total"] = time.perf_counter() - started_at
     logging.info(
         "VM list performance: vms=%d reservations=%d output_bytes=%d timings_ms=%s",
-        vm_count,
-        reservation_count,
+        len(report["value"]),
+        len(report["protectionDetails"]["capacityReservations"]),
         len(body.encode("utf-8")),
         {name: round(seconds * 1000, 1) for name, seconds in timings.items()},
     )
@@ -359,7 +278,7 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
         mimetype="application/json",
         headers={
             "Server-Timing": server_timing,
-            "X-VM-List-Counts": f"vms={vm_count}; reservations={reservation_count}",
+            "X-VM-List-Counts": f"resources={report['count']}; reservations={len(report['protectionDetails']['capacityReservations'])}",
         },
     )
 

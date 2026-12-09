@@ -5,9 +5,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { once } = require("node:events");
 const { spawnSync } = require("node:child_process");
-const os = require("node:os");
-const { generateFixtures } = require("../generate-fixtures");
-const { buildDemo, validatePackage } = require("../package");
+const { generateFixtures, assessProtection } = require("../generate-fixtures");
+const { buildDemo, validatePackage, validateCoverage } = require("../package");
 const { createPreviewServer } = require("../serve");
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -60,13 +59,18 @@ test("coherent fixtures feed the actual Coverage and Usage report models", async
   assert.equal(coverage.value[0].odcrCoverage.updatedAt, "2026-12-01T12:00:00.000Z");
   h.context.coverage = coverage;
   h.context.usage = usage;
+  vm.runInContext("validateCoverageProtection(coverage)", h.context);
   const view = vm.runInContext(`buildCoverageReportViewModel({
     referenceRows: coverage.value, metadata: coverage.metadata, groupBy: "none"
   })`, h.context);
   assert.equal(view.referenceCount, 54);
   assert.equal(view.marking.total.markedReferenceCount, 37);
-  assert.equal(view.coverage.total.evaluatedReferenceCount, 42);
-  assert.equal(view.coverage.total.notEvaluatedReferenceCount, 12);
+  assert.equal(view.coverage.total.evaluatedReferenceCount, 53);
+  assert.equal(view.coverage.total.notEvaluatedReferenceCount, 1);
+  assert.equal(view.coverage.total.assignedPercent,
+    view.coverage.total.assignedReferenceCount * 100 / coverage.count);
+  assert.equal(view.coverageDetails.populationCount, 54);
+  assert.equal(view.coverageDetails.rows.reduce((total, row) => total + row.referenceCount, 0), 54);
   assert.equal(view.prerequisites.total.evaluatedReferenceCount, 54);
   assert.equal(view.prerequisites.total.notEvaluatedReferenceCount, 0);
   const models = vm.runInContext(`buildOdcrUsageModels(
@@ -77,8 +81,10 @@ test("coherent fixtures feed the actual Coverage and Usage report models", async
   assert.equal(models.groupRows[0].last30DaysUnusedHours, 1102.25);
   assert.equal(models.groupRows[0].last30DaysUnusedCost, 350.8125);
   assert.equal(models.groupRows[0].last7DaysUnusedHours, 150);
-  for (const row of coverage.value.filter((row) => row.matchingCapacityReservationId)) {
-    assert(usage.capacityReservations.some((reservation) => reservation.id === row.matchingCapacityReservationId));
+  for (const record of Object.values(coverage.protectionDetails.resources)) {
+    for (const id of record.matchingReservationIds.ids) {
+      assert(usage.capacityReservations.some((reservation) => reservation.id === id));
+    }
   }
 });
 
@@ -96,13 +102,14 @@ test("mixed fixtures demonstrate aggregate types, zero scale, zones, warnings, a
   assert.deepEqual([vms.length, vmss.length, pools.length], [42, 6, 6]);
   assert.equal(new Set(coverage.value.map((row) => row.id)).size, coverage.count);
   for (const rows of [vmss, pools]) {
-    assert(rows.some((row) => row.typeDetails.desiredInstanceCount === 0));
+    assert(rows.some((row) => row.protection.status === "no_current_instances"));
     for (const row of rows) {
       for (const field of [
         "reservationStatus", "powerState",
         "reservationCapacity", "reservationAssociatedCount", "reservationAllocatedCount",
         "isCapacityReservationAllocated", "matchingCapacityReservationId", "matchingCapacityReservationName",
-      ]) assert.equal(row[field], null, `${row.name}: ${field} must remain unevaluated.`);
+      ]) assert(!Object.hasOwn(row, field), `${row.name}: ${field} must be absent.`);
+      assert(!Object.hasOwn(row.typeDetails, "desiredInstanceCount"));
     }
     assert.deepEqual(new Set(rows.map((row) => row.odcrSupportabilityStatus)),
       new Set(["Supported", "Unsupported", "Unknown"]));
@@ -114,9 +121,10 @@ test("mixed fixtures demonstrate aggregate types, zero scale, zones, warnings, a
   for (const row of pools) assert.equal(row.id, `${row.typeDetails.clusterId}/agentpools/${row.name}`);
   h.context.coverage = coverage;
   const result = JSON.parse(vm.runInContext(`JSON.stringify((() => {
-    const feature = createVmCoverageFeature();
+    const feature = Object.defineProperties(createResourceActionsFeature(), Object.getOwnPropertyDescriptors(createVmCoverageFeature()));
     feature.scheduleCoverageReportCharts = () => {};
     feature.vmMetadata = coverage.metadata;
+    feature.protectionDetails = coverage.protectionDetails;
     feature.vms = coverage.value;
     feature.syncVmBusinessContextFilters();
     feature.seedVmFilterOptions(feature.vms);
@@ -128,28 +136,34 @@ test("mixed fixtures demonstrate aggregate types, zero scale, zones, warnings, a
         notEvaluated: feature.coverageReportView.coverage.total.notEvaluatedReferenceCount
           + feature.coverageReportView.unassociation.total.notEvaluatedReferenceCount };
     });
-    const warnings = coverage.value.filter((row) => row.typeDetails.clusterId).map((row) => !!coverageCrgWarning(row));
+    const warnings = coverage.value.filter((row) => row.typeDetails.clusterId)
+      .map((row) => !!coverageCrgWarning(row, coverage.protectionDetails));
     return { filtered, warnings };
   })())`, h.context));
   assert.deepEqual(result.filtered.map((row) => [row.table, row.report]), [[42, 42], [6, 6], [6, 6]]);
-  assert.deepEqual(result.filtered.map((row) => row.notEvaluated), [0, 6, 6]);
-  assert.deepEqual(result.warnings, [false, true, true, true, false, false]);
-  for (const pool of pools) {
-    if (Object.hasOwn(pool.typeDetails, "backingVmssCapacityReservationGroupId")) {
-      assert.match(pool.typeDetails.backingVmssName, /^aks-.*-vmss$/);
-    } else {
-      assert(!Object.hasOwn(pool.typeDetails, "backingVmssName"));
-    }
-  }
+  assert.deepEqual(result.filtered.map((row) => row.notEvaluated), [1, 0, 0],
+    "Unknown configuration remains identified independently of the all-resource denominator.");
+  assert.equal(result.warnings[0], true, "Desired/effective differences must remain visible for a fully backed pool.");
+  assert.equal(pools[0].configuredAssociation.status, "not_configured");
+  assert.equal(pools[0].protection.status, "protected");
+  assert.equal(coverage.protectionDetails.resources[pools[0].id].modelIds.ids.length, 2);
+  const partialVmss = vmss.find((row) =>
+    coverage.protectionDetails.resources[row.id].instanceIds.state === "incomplete");
+  assert(partialVmss, "Exercise genuine incomplete discovery rather than a configured-count mismatch.");
+  assert.equal(partialVmss.protection.status, "unknown");
+  assert.equal(partialVmss.protection.currentInstanceCount, null);
+  assert(coverage.protectionDetails.resources[partialVmss.id].modelIds.ids.every((id) =>
+    coverage.protectionDetails.models[id].instanceIds.state === "incomplete"));
 });
 
-test("schema-4 fixtures are exhaustive, applicable, ordered, and exercise every prerequisite status", () => {
+test("schema-5 fixtures are exhaustive, applicable, ordered, and exercise every prerequisite status", () => {
   const { coverage } = generateFixtures();
   const keys = [
     "regularPriority", "dedicatedHost", "availabilitySet", "proximityPlacementGroup",
     "ultraDisk", "legacyVMNVA", "vmssPlacementModel", "vmSkuSupport", "hibernation",
   ];
-  assert.equal(coverage.metadata.schemaVersion, 4);
+  assert.equal(coverage.metadata.schemaVersion, 5);
+  validateCoverage(coverage);
   assert.deepEqual(Object.keys(coverage.metadata.odcrRequirements), ["definitions"]);
   const definitions = coverage.metadata.odcrRequirements.definitions;
   assert.deepEqual(definitions.map((definition) => definition.key), keys);
@@ -170,6 +184,151 @@ test("schema-4 fixtures are exhaustive, applicable, ordered, and exercise every 
   }
 });
 
+test("shared backing results follow N/Q/O/P across models, zones and outside consumers", () => {
+  const { coverage, usage } = generateFixtures();
+  const details = coverage.protectionDetails;
+  assert.deepEqual(new Set(coverage.value.map((row) => row.protection.status)),
+    new Set(["protected", "partially_protected", "not_protected", "unknown", "no_current_instances"]));
+  for (const row of coverage.value) {
+    const resource = details.resources[row.id];
+    let total = 0;
+    for (const [id, contribution] of Object.entries(resource.contributions)) {
+      const reservation = details.capacityReservations[id];
+      const inventory = usage.capacityReservations.find((record) => record.id === id);
+      assert.equal(reservation.name, inventory.name);
+      assert.equal(reservation.configuredCapacity, inventory.reservedQuantity);
+      if (contribution.backedInstanceCount === null) continue;
+      if (reservation.assessedCapacity === 0) {
+        assert.equal(contribution.backedInstanceCount, 0);
+      } else {
+        assert.equal(reservation.associatedInstanceIds.state, "complete");
+        const own = reservation.associatedInstanceIds.ids.filter((id) => resource.instanceIds.ids.includes(id));
+        const others = reservation.associatedInstanceIds.ids.filter((id) => !resource.instanceIds.ids.includes(id));
+        assert.equal(contribution.currentInstanceCount, own.length);
+        assert.equal(contribution.otherAssociatedInstanceCount, others.length);
+        assert.equal(contribution.backedInstanceCount, Math.min(own.length, Math.max(0, reservation.assessedCapacity - others.length)));
+      }
+      total += contribution.backedInstanceCount;
+    }
+    if (row.protection.status !== "unknown") assert.equal(row.protection.backedInstanceCount, total);
+  }
+  const multi = coverage.value.find((row) => details.resources[row.id].modelIds.ids.length === 2);
+  const resource = details.resources[multi.id];
+  assert.equal(resource.instanceIds.ids.length, 2);
+  assert.equal(resource.matchingReservationIds.ids.length, 2);
+  assert.equal(new Set(resource.instanceIds.ids.map((id) => details.instances[id].physicalZones[0])).size, 2);
+  const shared = details.capacityReservations[resource.matchingReservationIds.ids[1]];
+  assert(shared.associatedInstanceIds.ids.some((id) => !Object.hasOwn(details.instances, id)),
+    "An outside consumer without optional metadata must still count toward pressure.");
+  assert(coverage.value.some((row) => details.resources[row.id].instanceIds.ids.some((id) => {
+    const instance = details.instances[id];
+    return details.resources[row.id].matchingReservationIds.ids.some((crId) => {
+      const cr = details.capacityReservations[crId];
+      return instance.subscriptionId !== cr.subscriptionId
+        && JSON.stringify(instance.logicalZones) !== JSON.stringify(cr.logicalZones)
+        && JSON.stringify(instance.physicalZones) === JSON.stringify(cr.physicalZones);
+    });
+  })), "Cross-subscription matching uses physical placement, not equal logical labels.");
+});
+
+test("failed reservation messaging uses reported capacity rather than configured quantity", () => {
+  const { coverage } = generateFixtures();
+  const failed = Object.values(coverage.protectionDetails.capacityReservations)
+    .filter((reservation) => reservation.provisioningState === "Failed");
+  assert(failed.length);
+  for (const reservation of failed) {
+    const message = reservation.issues.find((issue) => issue.code === "operation_not_succeeded").message;
+    assert.match(message, /provisioning state as Failed/);
+    assert(message.includes(`using the ${reservation.currentCapacity} reserved units Azure currently reports`));
+    assert.match(message, /Check the reservation in Azure for details of the failed operation/);
+    assert.doesNotMatch(message, /\bQ\b/);
+    const difference = reservation.issues.find((issue) => issue.code === "capacity_difference").message;
+    assert(difference.includes(`Configured quantity: ${reservation.configuredCapacity} units`));
+    assert(difference.includes(`Azure-reported current capacity: ${reservation.currentCapacity} units`));
+    assert.match(difference, /Capacity backing uses the reported current capacity/);
+  }
+});
+
+test("capacity and membership evidence variants preserve conservative and Unknown boundaries", () => {
+  const fixture = () => {
+    const { coverage } = generateFixtures();
+    const row = coverage.value[0];
+    const details = coverage.protectionDetails;
+    const id = details.resources[row.id].matchingReservationIds.ids[0];
+    return { row, details, reservation: details.capacityReservations[id] };
+  };
+  for (const state of ["unavailable", "incomplete", "invalid"]) {
+    const { row, details, reservation } = fixture();
+    reservation.associatedInstanceIds = { state, ids: state === "unavailable" ? [] : [row.id] };
+    assert.equal(assessProtection(row, details).status, "unknown");
+    reservation.currentCapacity = null;
+    reservation.currentCapacityState = "unavailable";
+    reservation.assessedCapacity = 0;
+    const result = assessProtection(row, details);
+    assert.equal(result.status, "not_protected");
+    assert.equal(result.backedInstanceCount, 0, "Q=0 does not require membership to prove zero contribution.");
+  }
+  const { row, details, reservation } = fixture();
+  reservation.provisioningState = "Failed";
+  reservation.configuredCapacity = 99;
+  reservation.allocatedInstanceIds = { state: "unavailable", ids: [] };
+  assert.equal(assessProtection(row, details).status, "protected", "Operation/configured quantity and missing allocation do not override valid Q.");
+  reservation.allocatedInstanceIds = { state: "complete", ids: [
+    "/subscriptions/00000000-0000-4000-8000-000000000001/resourcegroups/rg-demo-outside/providers/microsoft.compute/virtualmachines/conflict",
+  ] };
+  assert.equal(assessProtection(row, details).status, "unknown");
+  reservation.allocatedInstanceIds = { state: "complete", ids: [] };
+  reservation.assessedCapacity = null;
+  reservation.currentCapacity = null;
+  reservation.currentCapacityState = "invalid";
+  assert.equal(assessProtection(row, details).status, "unknown");
+  const pool = generateFixtures().coverage;
+  const aggregate = pool.value.find((row) => pool.protectionDetails.resources[row.id].modelIds.ids.length === 2);
+  const resource = pool.protectionDetails.resources[aggregate.id];
+  pool.protectionDetails.capacityReservations[resource.matchingReservationIds.ids[0]].assessedCapacity = null;
+  assert.equal(assessProtection(aggregate, pool.protectionDetails).status, "unknown");
+  assert(Object.values(resource.contributions).some((entry) => entry.backedInstanceCount > 0),
+    "Unknown retains known contributions from independent reservations.");
+});
+
+test("schema validation rejects contract defects without requiring metadata for outside membership", () => {
+  validateCoverage(generateFixtures().coverage);
+  for (const change of [
+    (coverage) => { delete coverage.protectionDetails; },
+    (coverage) => { delete coverage.protectionDetails.resources[coverage.value[0].id]; },
+    (coverage) => { coverage.value[0].protection.status = "Fully backed"; },
+    (coverage) => { coverage.value[0].protection.backedInstanceCount = true; },
+    (coverage) => { coverage.value[0].typeDetails.desiredInstanceCount = 0; },
+    (coverage) => { Object.values(coverage.protectionDetails.instances)[0].powerState = "VM running"; },
+    (coverage) => { Object.values(coverage.protectionDetails.capacityReservations)[0].associatedInstanceIds.state = "missing"; },
+    (coverage) => { delete Object.values(coverage.protectionDetails.instances)[0].modelId; },
+    (coverage) => {
+      const record = structuredClone(Object.values(coverage.protectionDetails.instances)[0]);
+      record.id += "/unsupported-child";
+      coverage.protectionDetails.instances[record.id] = record;
+    },
+    (coverage) => { coverage.metadata.odcrRequirements.definitions.pop(); },
+  ]) {
+    const coverage = structuredClone(generateFixtures().coverage);
+    change(coverage);
+    assert.throws(() => validateCoverage(coverage));
+  }
+});
+
+test("scoped coverage retains all shared evidence and does not reassess hidden pressure", async () => {
+  const h = harness();
+  const all = (await h.send("/api/odcr/coverage", {})).body;
+  const filtered = (await h.send("/api/odcr/coverage", {
+    subscriptionIds: [all.value[0].subscriptionId], locations: ["westeurope"],
+  })).body;
+  assert.equal(filtered.count, 9);
+  assert.deepEqual(filtered.protectionDetails, all.protectionDetails);
+  for (const row of filtered.value) assert.deepEqual(row.protection, all.value.find((other) => other.id === row.id).protection);
+  const empty = (await h.send("/api/odcr/coverage", { subscriptionIds: [] })).body;
+  assert.equal(empty.count, 0);
+  assert.deepEqual(empty.protectionDetails, all.protectionDetails);
+});
+
 test("prerequisite report, issue and status filters and CSV share explicit results", async () => {
   const h = harness();
   for (const script of [
@@ -179,9 +338,10 @@ test("prerequisite report, issue and status filters and CSV share explicit resul
   ]) h.load(path.join("web", script));
   h.context.coverage = (await h.send("/api/odcr/coverage", {})).body;
   const result = JSON.parse(vm.runInContext(`JSON.stringify((() => {
-    const feature = createVmCoverageFeature();
+    const feature = Object.defineProperties(createResourceActionsFeature(), Object.getOwnPropertyDescriptors(createVmCoverageFeature()));
     feature.scheduleCoverageReportCharts = () => {};
     feature.vmMetadata = coverage.metadata;
+    feature.protectionDetails = coverage.protectionDetails;
     feature.vms = coverage.value;
     feature.syncVmBusinessContextFilters();
     feature.seedVmFilterOptions(feature.vms);
@@ -233,7 +393,8 @@ test("mixed-resource decisions persist on canonical VM, Uniform VMSS, and pool I
     assert.equal(row.odcrCoverage.note, "Synthetic mixed-resource review");
     assert.equal(row.odcrCoverage.priority, "low");
     assert.equal(row.odcrCoverage.updatedBy.displayName, "Demo visitor (this browser)");
-    if (row.resourceType !== "microsoft.compute/virtualmachines") assert.equal(row.reservationStatus, null);
+    assert(!Object.hasOwn(row, "reservationStatus"));
+    assert(row.protection.status);
   }
 });
 
@@ -434,7 +595,8 @@ test("demo bootstrap limits routes and isolates frontend preferences", () => {
 });
 
 test("Windows demo startup confirms occupied-port shutdown before building", { skip: process.platform !== "win32" }, (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "az-capa-demo-start-"));
+  fs.mkdirSync(path.join(ROOT, "artifacts"), { recursive: true });
+  const directory = fs.mkdtempSync(path.join(ROOT, "artifacts", "demo-start-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   fs.copyFileSync(path.join(ROOT, "start-demo.ps1"), path.join(directory, "start-demo.ps1"));
   fs.writeFileSync(path.join(directory, "build-demo.ps1"), "Write-Output 'TEST_BUILD'\n");
@@ -501,7 +663,7 @@ test("Windows demo startup confirms occupied-port shutdown before building", { s
 test("packaged demo serves only static project-site files and rejects broken compositions", async (t) => {
   const output = buildDemo();
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, "demo", "fixtures.json"), "utf8")),
-    generateFixtures(), "The generated sanitized fixtures must match the current schema-4 generator.");
+    generateFixtures(), "The generated sanitized fixtures must match the current schema-5 generator.");
   assert(!fs.existsSync(path.join(output, "function_app.py")));
   assert(!fs.existsSync(path.join(output, "demo", "generate-fixtures.js")));
   const transportPath = path.join(output, "js", "shared", "transport.js");

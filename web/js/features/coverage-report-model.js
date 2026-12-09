@@ -13,19 +13,172 @@ const COVERAGE_PREREQUISITE_RESOURCE_TYPES = Object.freeze([
   "microsoft.compute/virtualmachinescalesets",
   "microsoft.containerservice/managedclusters/agentpools",
 ]);
+const COVERAGE_BACKING_STATUSES = Object.freeze([
+  { value: "not_protected", label: "Not backed", tone: "err", color: "#f85149" },
+  { value: "partially_protected", label: "Partially backed", tone: "warn", color: "#d29922" },
+  { value: "protected", label: "Fully backed", tone: "ok", color: "#3fb950" },
+  { value: "unknown", label: "Unknown", tone: "warn", color: "#d29922" },
+  { value: "no_current_instances", label: "No current instances", tone: "muted", color: "#8b949e" },
+]);
 
-function coverageReportPrerequisites(row, metadata) {
+function coverageBackingStatus(row) {
+  const status = COVERAGE_BACKING_STATUSES.find((item) => item.value === row?.protection?.status);
+  if (!status) throw new Error("ODCR protection contract error: invalid protection status");
+  return status;
+}
+
+function validateCoverageProtection(data) {
+  const defect = (message) => { throw new Error(`ODCR protection contract error: ${message}`); };
+  const object = (value) => value && typeof value === "object" && !Array.isArray(value);
+  const normalized = (id) => typeof id === "string" && id.startsWith("/subscriptions/")
+    && id === id.trim().replace(/\/+$/, "").toLowerCase();
+  const prefix = "/subscriptions/[^/]+/resourcegroups/[^/]+/providers/";
+  const kinds = {
+    resources: "(?:microsoft.compute/(?:virtualmachines|virtualmachinescalesets)/[^/]+|microsoft.containerservice/managedclusters/[^/]+/agentpools/[^/]+)",
+    models: "microsoft.compute/virtualmachinescalesets/[^/]+",
+    instances: "microsoft.compute/(?:virtualmachines/[^/]+|virtualmachinescalesets/[^/]+/virtualmachines/[^/]+)",
+    capacityReservationGroups: "microsoft.compute/capacityreservationgroups/[^/]+",
+    capacityReservations: "microsoft.compute/capacityreservationgroups/[^/]+/capacityreservations/[^/]+",
+  };
+  const kindPatterns = Object.fromEntries(Object.entries(kinds).map(([key, value]) =>
+    [key, new RegExp(`^${prefix}${value}$`)]));
+  const count = (value) => value === null || Number.isSafeInteger(value) && value >= 0;
+  const details = data.protectionDetails;
+  if (data.metadata?.schemaVersion !== 5 || !object(details) || !Array.isArray(data.value)
+      || data.count !== data.value.length) defect("invalid schema-5 envelope");
+  const maps = ["resources", "models", "instances", "capacityReservationGroups", "capacityReservations"];
+  if (Object.keys(details).length !== maps.length) defect("expected exactly five evidence maps");
+  for (const map of maps) if (!object(details[map])) defect(`missing ${map} map`);
+  const issues = (record) => {
+    if (!Array.isArray(record.issues) || record.issues.some((issue) =>
+      !object(issue) || Object.keys(issue).length !== 4 || typeof issue.code !== "string" || !issue.code
+      || !(issue.field === null || typeof issue.field === "string")
+      || typeof issue.message !== "string" || !Array.isArray(issue.relatedIds)
+      || issue.relatedIds.some((id) => !normalized(id)))) defect("invalid evidence issues");
+  };
+  const ids = (evidence, target = null) => {
+    if (!object(evidence) || !["complete", "incomplete", "unavailable", "invalid"].includes(evidence.state)
+        || !Array.isArray(evidence.ids) || evidence.ids.some((id) => !normalized(id))
+        || new Set(evidence.ids).size !== evidence.ids.length
+        || [...evidence.ids].sort().some((id, index) => id !== evidence.ids[index])
+        || evidence.state === "unavailable" && evidence.ids.length) defect("invalid EvidenceIds");
+    const pattern = kindPatterns[target || "instances"];
+    if (evidence.ids.some((id) => !pattern.test(id))) defect("invalid evidence ID kind");
+    if (target && evidence.ids.some((id) => !Object.hasOwn(details[target], id))) defect(`unresolved ${target} reference`);
+  };
+  const association = (value) => {
+    if (!object(value) || !["configured", "not_configured", "unknown"].includes(value.status)
+        || value.status === "unknown" && (typeof value.reason !== "string" || !value.reason)) {
+      defect("invalid configured association");
+    }
+  };
+  const reference = (record, field, target) => {
+    if (record[field] !== null && (!normalized(record[field])
+        || !Object.hasOwn(details[target], record[field]))) defect(`unresolved ${field}`);
+  };
+  const retired = ["reservationStatus", "matchingCapacityReservationId", "matchingCapacityReservationName",
+    "reservationCapacity", "reservationAssociatedCount", "reservationAllocatedCount",
+    "isCapacityReservationAllocated", "powerState", "desiredInstanceCount"];
+  const noRetiredFields = (value) => {
+    if (!value || typeof value !== "object") return;
+    for (const [key, child] of Object.entries(value)) {
+      if (retired.includes(key)) defect("retired Coverage field");
+      noRetiredFields(child);
+    }
+  };
+  noRetiredFields(data);
+  for (const map of maps) {
+    for (const [id, record] of Object.entries(details[map])) {
+      if (!normalized(id) || !kindPatterns[map].test(id) || !object(record)
+          || record.id !== id) defect("invalid record ID");
+      issues(record);
+      if (map !== "resources" && !["available", "unavailable", "invalid"].includes(record.sourceState)) defect("invalid source state");
+      if (map === "resources") {
+        ids(record.modelIds, "models");
+        ids(record.instanceIds, "instances");
+        ids(record.matchingReservationIds, "capacityReservations");
+        ids(record.unmatchedInstanceIds, "instances");
+        for (const [target, field] of [["models", "modelIds"], ["instances", "instanceIds"]]) {
+          if (record[field].ids.some((childId) => !object(details[target][childId])
+              || details[target][childId].ownerResourceId !== null
+                && details[target][childId].ownerResourceId !== id)) defect("conflicting resource ownership");
+        }
+        if (record.unmatchedInstanceIds.ids.some((id) => !record.instanceIds.ids.includes(id))) defect("unmatched instance outside resource");
+        if (!object(record.contributions)) defect("missing contributions");
+        if (record.matchingReservationIds.ids.some((id) => !Object.hasOwn(record.contributions, id))) defect("missing contribution");
+        for (const [reservationId, contribution] of Object.entries(record.contributions)) {
+          if (!record.matchingReservationIds.ids.includes(reservationId)
+              || !object(contribution) || Object.keys(contribution).length !== 3
+              || !["currentInstanceCount", "otherAssociatedInstanceCount", "backedInstanceCount"]
+                .every((key) => Object.hasOwn(contribution, key) && count(contribution[key]))
+              || contribution.backedInstanceCount !== null && contribution.currentInstanceCount !== null
+                && contribution.backedInstanceCount > contribution.currentInstanceCount) defect("invalid contribution");
+        }
+      } else if (map === "models" || map === "instances") {
+        reference(record, "ownerResourceId", "resources");
+        reference(record, "capacityReservationGroupId", "capacityReservationGroups");
+        association(record.configuredAssociation);
+        if (map === "models") {
+          ids(record.instanceIds, "instances");
+          if (record.instanceIds.ids.some((instanceId) => !object(details.instances[instanceId])
+              || details.instances[instanceId].modelId !== id)) defect("conflicting instance model");
+        } else {
+          reference(record, "modelId", "models");
+          if (!Object.hasOwn(record, "latestModelApplied")) defect("missing model application evidence");
+        }
+      } else if (map === "capacityReservationGroups") {
+        ids(record.reservationIds, "capacityReservations");
+      } else {
+        reference(record, "capacityReservationGroupId", "capacityReservationGroups");
+        ids(record.associatedInstanceIds);
+        ids(record.allocatedInstanceIds);
+        if (!["available", "unavailable", "invalid"].includes(record.currentCapacityState)
+            || !count(record.currentCapacity) || !count(record.assessedCapacity)
+            || !count(record.configuredCapacity)) defect("invalid capacity evidence");
+        if (record.currentCapacityState === "available"
+            ? record.currentCapacity === null || record.assessedCapacity !== record.currentCapacity
+            : record.currentCapacity !== null || record.currentCapacityState === "invalid" && record.assessedCapacity !== null
+              || record.currentCapacityState === "unavailable"
+                && record.assessedCapacity !== (record.sourceState === "available" ? 0 : null)) defect("inconsistent capacity evidence");
+      }
+    }
+  }
+  const resourceIds = new Set();
+  for (const row of data.value) {
+    if (!normalized(row.id) || !Object.hasOwn(details.resources, row.id)) defect("missing resource details");
+    if (resourceIds.has(row.id)) defect("duplicate canonical resource");
+    resourceIds.add(row.id);
+    association(row.configuredAssociation);
+    const status = coverageBackingStatus(row).value;
+    const protection = row.protection;
+    const n = protection.currentInstanceCount;
+    const p = protection.backedInstanceCount;
+    if (typeof protection.reason !== "string" || !protection.reason
+        || !Object.hasOwn(protection, "currentInstanceCount") || !count(n)
+        || !Object.hasOwn(protection, "backedInstanceCount") || !count(p)
+        || n !== null && p !== null && p > n
+        || status === "unknown" && p !== null
+        || status !== "unknown" && (n === null || p === null)
+        || status === "protected" && !(n > 0 && p === n)
+        || status === "partially_protected" && !(p > 0 && p < n)
+        || status === "not_protected" && !(n > 0 && p === 0)
+        || status === "no_current_instances" && !(n === 0 && p === 0)
+        || row.resourceType === COVERAGE_PREREQUISITE_RESOURCE_TYPES[0]
+          && (n !== 1 || ["partially_protected", "no_current_instances"].includes(status))) defect("inconsistent protection counts");
+  }
+  return details;
+}
+
+const COVERAGE_VALIDATED_PREREQUISITES = Symbol("validatedPrerequisites");
+const COVERAGE_VALIDATED_DEFINITIONS = Symbol("validatedDefinitions");
+
+function coveragePrerequisiteDefinitions(metadata) {
+  if (metadata?.[COVERAGE_VALIDATED_DEFINITIONS]) {
+    return metadata[COVERAGE_VALIDATED_DEFINITIONS];
+  }
   const defect = (message) => {
     throw new Error(`ODCR prerequisite contract error: ${message}`);
   };
-  if (!row) return defect("missing resource");
-  const type = row.resourceType;
-  if (!COVERAGE_PREREQUISITE_RESOURCE_TYPES.includes(type)) {
-    return defect("unrecognized resource type");
-  }
-  if (row.odcrRequirements === null && row.odcrSupportabilityStatus === null) {
-    return { status: null, requirements: null };
-  }
   const contract = metadata && metadata.odcrRequirements;
   const definitions = contract && contract.definitions;
   if (!contract || Object.hasOwn(contract, "defaultStatus")
@@ -47,6 +200,26 @@ function coverageReportPrerequisites(row, metadata) {
       return defect(`invalid applicability for ${key}`);
     }
   }
+  return definitions;
+}
+
+function coverageReportPrerequisites(row, metadata) {
+  const defect = (message) => {
+    throw new Error(`ODCR prerequisite contract error: ${message}`);
+  };
+  if (!row) return defect("missing resource");
+  const type = row.resourceType;
+  if (!COVERAGE_PREREQUISITE_RESOURCE_TYPES.includes(type)) {
+    return defect("unrecognized resource type");
+  }
+  const prepared = row[COVERAGE_VALIDATED_PREREQUISITES];
+  if (prepared && prepared.metadata === metadata && prepared.type === type
+      && prepared.results === row.odcrRequirements
+      && prepared.status === row.odcrSupportabilityStatus) return prepared.value;
+  if (row.odcrRequirements === null && row.odcrSupportabilityStatus === null) {
+    return { status: null, requirements: null };
+  }
+  const definitions = coveragePrerequisiteDefinitions(metadata);
   const results = row.odcrRequirements;
   if (!Array.isArray(results) || results.length !== definitions.length) {
     return defect("missing or unexpected results; expected nine explicit results");
@@ -76,6 +249,40 @@ function coverageReportPrerequisites(row, metadata) {
   return { status, requirements };
 }
 
+function prepareCoveragePrerequisites(rows, metadata) {
+  // Own immutable prerequisite inputs for this response, not mutable caller identities.
+  const freeze = (value) => {
+    if (value && typeof value === "object") {
+      Object.values(value).forEach(freeze);
+      Object.freeze(value);
+    }
+    return value;
+  };
+  const shared = JSON.parse(JSON.stringify(metadata));
+  const definitions = coveragePrerequisiteDefinitions(shared);
+  Object.defineProperty(shared, COVERAGE_VALIDATED_DEFINITIONS, { value: definitions });
+  freeze(shared);
+  const preparedRows = rows.map((source) => {
+    const row = { ...source, odcrRequirements: freeze(
+      source.odcrRequirements === undefined ? undefined
+        : JSON.parse(JSON.stringify(source.odcrRequirements))
+    ) };
+    const resolved = coverageReportPrerequisites(row, shared);
+    const value = freeze({
+      ...resolved,
+      statuses: row.odcrRequirements === null ? null : Object.fromEntries(
+        row.odcrRequirements.map((result) => [result.key, result.status])
+      ),
+    });
+    row[COVERAGE_VALIDATED_PREREQUISITES] = Object.freeze({
+      metadata: shared, type: row.resourceType, results: row.odcrRequirements,
+      status: row.odcrSupportabilityStatus, value,
+    });
+    return row;
+  });
+  return { rows: preparedRows, metadata: shared };
+}
+
 function coverageReportCategoryKey(row) {
   const coverage = row && row.odcrCoverage;
   if (!coverage || !coverage.decision) return "unmarked";
@@ -99,17 +306,21 @@ function coverageReportBlockPopulation(rows, block, unmarkedOwner = "required") 
 }
 
 function coverageReportAssociation(row) {
-  if (!row || row.reservationStatus == null) return "not_evaluated";
-  return row.reservationStatus !== "Not associated" ? "assigned" : "not_associated";
+  const status = row?.configuredAssociation?.status;
+  if (!["configured", "not_configured", "unknown"].includes(status)) {
+    throw new Error("ODCR protection contract error: invalid configured association");
+  }
+  return status;
 }
 
 function coverageReportRequirementStatus(row, requirementKey, metadata) {
-  const { requirements } = coverageReportPrerequisites(row, metadata);
+  const { requirements, statuses } = coverageReportPrerequisites(row, metadata);
   if (requirements === null) return null;
   if (!COVERAGE_REQUIREMENT_KEYS.includes(requirementKey)) {
     throw new Error(`ODCR prerequisite contract error: unexpected requirement ${requirementKey}`);
   }
-  return row.odcrRequirements.find((result) => result.key === requirementKey).status;
+  return statuses ? statuses[requirementKey]
+    : row.odcrRequirements.find((result) => result.key === requirementKey).status;
 }
 
 function coverageReportPercentage(numerator, denominator) {
@@ -158,9 +369,9 @@ function buildCoverageMarkingRows(groups) {
 
 function buildCoverageAssociationRows(groups) {
   return groups.map((group) => {
-    const evaluated = coverageReportCount(group.rows, (row) => row.reservationStatus != null);
+    const evaluated = coverageReportCount(group.rows, (row) => coverageReportAssociation(row) !== "unknown");
     const assigned = coverageReportCount(group.rows, (row) =>
-      coverageReportAssociation(row) === "assigned"
+      coverageReportAssociation(row) === "configured"
     );
     return {
       key: group.key,
@@ -170,17 +381,16 @@ function buildCoverageAssociationRows(groups) {
       evaluatedReferenceCount: evaluated,
       notEvaluatedReferenceCount: group.rows.length - evaluated,
       assignedReferenceCount: assigned,
-      assignedPercent: coverageReportPercentage(assigned, evaluated),
-      reviewReferenceCount: null,
+      assignedPercent: coverageReportPercentage(assigned, group.rows.length),
     };
   });
 }
 
 function buildCoverageUnassociationRows(groups) {
   return groups.map((group) => {
-    const evaluated = coverageReportCount(group.rows, (row) => row.reservationStatus != null);
+    const evaluated = coverageReportCount(group.rows, (row) => coverageReportAssociation(row) !== "unknown");
     const unassociated = coverageReportCount(group.rows, (row) =>
-      coverageReportAssociation(row) === "not_associated"
+      coverageReportAssociation(row) === "not_configured"
     );
     return {
       key: group.key,
@@ -190,20 +400,20 @@ function buildCoverageUnassociationRows(groups) {
       evaluatedReferenceCount: evaluated,
       notEvaluatedReferenceCount: group.rows.length - evaluated,
       unassociatedReferenceCount: unassociated,
-      unassociatedPercent: coverageReportPercentage(unassociated, evaluated),
+      unassociatedPercent: coverageReportPercentage(unassociated, group.rows.length),
     };
   });
 }
 
 function buildCoverageDetails(rows) {
-  const statuses = new Set(rows.map((row) => row.reservationStatus ?? "not_evaluated"));
+  const statuses = new Set(rows.map((row) => coverageBackingStatus(row).value));
   return [...statuses].map((status) => {
     const count = coverageReportCount(rows, (row) =>
-      (row.reservationStatus ?? "not_evaluated") === status
+      row.protection.status === status
     );
     return {
       key: status,
-      label: status === "not_evaluated" ? "Not evaluated" : status,
+      label: COVERAGE_BACKING_STATUSES.find((item) => item.value === status).label,
       referenceCount: count,
       percent: coverageReportPercentage(count, rows.length),
     };
@@ -247,14 +457,18 @@ function buildCoveragePrerequisiteRows(groups) {
 
 function buildCoveragePrerequisiteIssues(rows, metadata) {
   const definitions = metadata && metadata.odcrRequirements && metadata.odcrRequirements.definitions || [];
+  const counts = Object.fromEntries(definitions.map((definition) => [definition.key, 0]));
+  for (const row of rows) {
+    const { requirements } = coverageReportPrerequisites(row, metadata);
+    for (const result of requirements || []) {
+      if (result.status === "Failed" || result.status === "Unknown") counts[result.key]++;
+    }
+  }
   return definitions.map((definition) => {
-    const count = coverageReportCount(rows, (row) =>
-      ["Failed", "Unknown"].includes(coverageReportRequirementStatus(row, definition.key, metadata))
-    );
     return {
       key: definition.key,
       label: definition.label || definition.key,
-      referenceCount: count,
+      referenceCount: counts[definition.key],
     };
   }).filter((row) => row.referenceCount > 0).sort((left, right) =>
     right.referenceCount - left.referenceCount || left.label.localeCompare(right.label)
@@ -352,8 +566,7 @@ function createCoverageReportFacetMatchers({ groupDescriptor, metadata }) {
       return value === "marked" ? marked : value === "unmarked" && !marked;
     },
     association: (row, value) => coverageReportAssociation(row) === value,
-    reservationStatus: (row, value) => value === "not_evaluated"
-      ? row.reservationStatus == null : row.reservationStatus === value,
+    protection: (row, value) => coverageBackingStatus(row).value === value,
     prerequisiteStatus: (row, value) =>
       coverageReportPrerequisites(row, metadata).status === (value === "not_evaluated" ? null : value),
     prerequisiteIssue: (row, value) => ["Failed", "Unknown"].includes(
