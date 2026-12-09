@@ -96,6 +96,8 @@ _ASSETS = {
     "icons/generic-resource.svg",
     "icons/reserved-capacity.svg",
     "icons/virtual-machine.svg",
+    "icons/virtual-machine-scale-set.svg",
+    "icons/aks-node-pool.svg",
 }
 
 

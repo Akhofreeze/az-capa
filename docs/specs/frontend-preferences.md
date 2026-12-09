@@ -4,7 +4,7 @@
 
 Current implemented contract. Last verified on 2026-08-28.
 
-This specification changes the current transient behavior documented in
+This specification owns retention for the filter behavior documented in
 [Global Filters](global-filters.md) and [Coverage Report](odcr-coverage-report.md).
 Those documents remain the source of truth for filter semantics and report
 behavior; this document owns only browser retention and restoration.
@@ -15,11 +15,11 @@ Retain two user preferences across navigation, full page reloads, and browser
 restarts:
 
 1. The applied Global Filter selection shared by ODCR Coverage and ODCR Usage.
-2. Which ODCR Coverage block owns **Unmarked**: ODCR Required or ODCR not
+2. Which ODCR Coverage block displays **Unmarked**: ODCR Required or ODCR not
    Required.
 
 The store is a frontend concern. It does not change report request contracts,
-write preferences to the backend, synchronize devices, or change VM coverage
+write preferences to the backend, synchronize devices, or change resource coverage
 decisions.
 
 ## Goals
@@ -43,8 +43,9 @@ decisions.
 - Encryption or storage of credentials, tokens, user profiles, report data, or
   coverage decisions.
 - Expiration or unavailable-value recovery UI.
-- Retaining local report filters, search, sorting, pagination, group-by,
-  Coverage category selections, or unapplied Global Filter drafts.
+- Retaining local report filters (including resource type and capacity backing),
+  search, sorting, pagination, group-by, Coverage category selections, drawer
+  display options or expanded sections, or unapplied Global Filter drafts.
 
 ## Storage Choice and Lifetime
 
@@ -140,10 +141,11 @@ Allowed values are:
 
 The default is `required`.
 
-Ownership is a single independent preference. It is not keyed by, reset by, or
+Unmarked ownership means which block displays resources without a manual
+coverage decision. It is a single independent preference, not keyed by, reset by, or
 stored separately for Global Filter combinations. Moving Unmarked writes the
 new owner immediately after the existing atomic report-state update. It still
-changes analytical ownership only and never modifies a VM coverage decision.
+changes where Unmarked is displayed and never modifies a resource coverage decision.
 
 ### Whole-record writes
 
@@ -271,7 +273,7 @@ A persistence exception does not roll back the move.
 ### Navigation and refresh
 
 Route changes, Coverage/Usage tab changes, report Refresh, **Clear report
-filters**, and **Reset VM filters** do not alter stored preferences. A full page
+filters**, and **Reset resource filters** do not alter stored preferences. A full page
 reload restores both retained properties.
 
 There is no action that resets the whole preference record. Users can change
@@ -302,9 +304,9 @@ Introduce one small frontend preference-store module responsible for:
 - Merge-before-write updates for each retained property.
 
 The scope feature remains the owner of Global Filter interaction and request
-projection. The VM Coverage feature remains the owner of Unmarked movement and
+projection. The Coverage feature remains the owner of Unmarked movement and
 report recomputation. The root app lifecycle owns identity-first restoration
-and the gate before initial report loading.
+and ensures restoration completes before initial report loading.
 
 The store must expose behavior equivalent to:
 
@@ -319,8 +321,9 @@ compatible with the existing no-build, classic-script frontend architecture.
 
 ## Compatibility and Migration
 
-Version 1 has no predecessor because current preferences are memory-only. No
-migration is needed.
+The browser preference format is version 1, independent of Coverage API
+response schema version 5. Updating the report response does not require
+resetting or migrating browser preferences.
 
 Future incompatible shapes must use a new `schemaVersion`. Code must not guess
 at unknown versions. A future migration may read the old key and write a new

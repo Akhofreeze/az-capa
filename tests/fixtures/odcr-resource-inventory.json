@@ -1,0 +1,63 @@
+{
+  "vmss": [
+    {
+      "id": "/subscriptions/sub-a/resourcegroups/custom-nodes/providers/microsoft.compute/virtualmachinescalesets/backing",
+      "name": "backing",
+      "subscriptionId": "sub-a",
+      "subscriptionName": "Application",
+      "resourceGroup": "custom-nodes",
+      "location": "swedencentral",
+      "logicalZones": ["3", "1", "2"],
+      "vmSize": "Standard_D2as_v5",
+      "_skuSourceUsable": true,
+      "desiredInstanceCount": 0,
+      "poolName": "system",
+      "capacityReservationGroupId": "/subscriptions/sub-a/resourcegroups/capacity/providers/microsoft.compute/capacityreservationgroups/backing",
+      "_tagEvidenceUsable": true,
+      "hasLegacyVMNVATag": false,
+      "modelConfiguration": {"singlePlacementGroup": false, "platformFaultDomainCount": 1, "virtualMachineProfile": {}, "upgradePolicy": {"mode": "Manual"}}
+    },
+    {
+      "id": "/subscriptions/sub-a/resourcegroups/application/providers/microsoft.compute/virtualmachinescalesets/standalone",
+      "name": "standalone",
+      "subscriptionId": "sub-a",
+      "subscriptionName": "Application",
+      "resourceGroup": "application",
+      "location": "swedencentral",
+      "logicalZones": ["3", "1", "1", "2"],
+      "vmSize": "Standard_D2as_v5",
+      "_skuSourceUsable": true,
+      "desiredInstanceCount": 0,
+      "poolName": "",
+      "capacityReservationGroupId": null,
+      "_tagEvidenceUsable": true,
+      "hasLegacyVMNVATag": false,
+      "modelConfiguration": {"singlePlacementGroup": false, "platformFaultDomainCount": 1, "virtualMachineProfile": {}}
+    }
+  ],
+  "pools": [
+    {
+      "id": "/subscriptions/sub-a/resourceGroups/clusters/providers/Microsoft.ContainerService/managedClusters/cluster",
+      "clusterName": "cluster",
+      "name": "system",
+      "subscriptionId": "SUB-A",
+      "subscriptionName": "Application",
+      "resourceGroup": "clusters",
+      "nodeResourceGroup": "CUSTOM-NODES",
+      "location": "swedencentral",
+      "logicalZones": ["3", "1", "2"],
+      "vmSize": "Standard_D2as_v5",
+      "_skuSourceUsable": true,
+      "desiredInstanceCount": 0,
+      "capacityReservationGroupId": null,
+      "poolConfiguration": {"name": "system", "type": "VirtualMachineScaleSets", "count": 0}
+    }
+  ],
+  "reservations": [
+    {
+      "capacityReservationGroupId": "/subscriptions/sub-a/resourcegroups/capacity/providers/microsoft.compute/capacityreservationgroups/backing",
+      "capacityReservationGroupName": "backing"
+    }
+  ],
+  "zoneMapping": {"1": "swedencentral-az3", "2": "swedencentral-az1", "3": "swedencentral-az2"}
+}

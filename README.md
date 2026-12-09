@@ -10,11 +10,12 @@ usage, reference, and operational data and presenting ODCR-oriented reports.
 
 ## Features
 
-- **ODCR coverage report:** Assess VM eligibility, prerequisites, reservation
-	status, and coverage needs through interactive charts and detailed tables.
+- **ODCR coverage report:** Assess prerequisites, configured CRG association,
+	conservative capacity backing and coverage needs for VMs, Uniform VMSS and
+	AKS node pools through interactive charts, tables and shared evidence drawers.
 - **ODCR usage report:** Analyze unused capacity-reservation hours and cost by
 	reservation or reservation group over 1-day, 7-day, and 30-day periods.
-- **Shared coverage decisions:** Record whether a VM requires ODCR coverage,
+- **Shared coverage decisions:** Record whether a resource requires ODCR coverage,
 	including priority, notes, editor identity, and update time.
 - **Interactive analysis and export:** Filter and group report data, switch between
 	logical and physical availability zones, include deleted reservations, and

@@ -1,9 +1,17 @@
 """Validation and wire contracts for shared manual ODCR coverage decisions."""
 from __future__ import annotations
 
+import concurrent.futures
 import re
 from dataclasses import dataclass
 from datetime import datetime
+
+from clients.resource_graph import run_graph_query
+from clients.resource_graph_kql import in_filter
+from services.odcr_resource_inventory import (
+    build_aks_pool_query, build_uniform_vmss_query, filter_aggregate_rows,
+    reconcile_aggregate_resources,
+)
 
 DECISION_REQUIRED = "required"
 DECISION_NOT_REQUIRED = "not_required"
@@ -11,10 +19,12 @@ VALID_DECISIONS = (DECISION_REQUIRED, DECISION_NOT_REQUIRED)
 VALID_PRIORITIES = ("low", "medium", "high")
 MAX_NOTE_LENGTH = 500
 MAX_RESOURCE_IDS = 500
+_VISIBILITY_QUERY_CHUNK = 100
 
-_VM_ID_RE = re.compile(
+_RESOURCE_ID_RE = re.compile(
     r"^/subscriptions/([^/]+)/resourcegroups/([^/]+)/providers/"
-    r"microsoft\.compute/virtualmachines/([^/]+)$",
+    r"(?:microsoft\.compute/(?:virtualmachines|virtualmachinescalesets)/[^/]+"
+    r"|microsoft\.containerservice/managedclusters/[^/]+/agentpools/[^/]+)$",
     re.IGNORECASE,
 )
 
@@ -29,17 +39,17 @@ class CoverageDecisionChange:
 
 def normalize_vm_resource_id(value: object) -> str:
     if not isinstance(value, str):
-        raise ValueError("Each resourceIds item must be a VM resource ID string.")
+        raise ValueError("Each resourceIds item must be a coverage resource ID string.")
     normalized = value.strip().rstrip("/").lower()
-    if not _VM_ID_RE.fullmatch(normalized):
-        raise ValueError(f"Invalid VM resource ID: {value!r}.")
+    if not _RESOURCE_ID_RE.fullmatch(normalized):
+        raise ValueError(f"Invalid coverage resource ID: {value!r}.")
     return normalized
 
 
 def subscription_id_from_resource_id(resource_id: str) -> str:
-    match = _VM_ID_RE.fullmatch(resource_id)
+    match = _RESOURCE_ID_RE.fullmatch(resource_id)
     if not match:
-        raise ValueError(f"Invalid VM resource ID: {resource_id!r}.")
+        raise ValueError(f"Invalid coverage resource ID: {resource_id!r}.")
     return match.group(1).lower()
 
 
@@ -120,11 +130,40 @@ def upsert_change(change: CoverageDecisionChange, audit) -> list[dict]:
     ]
 
 
-def build_visibility_query(resource_ids: tuple[str, ...]) -> str:
+def build_visibility_query(resource_ids: tuple[str, ...], *, locations: tuple[str, ...] = ()) -> str:
     values = ", ".join(f"'{value.replace(chr(39), chr(39) * 2)}'" for value in resource_ids)
+    location_filter = f"{in_filter('location', locations)} " if locations else ""
     return (
         "resources "
         "| where type =~ 'microsoft.compute/virtualmachines' "
         f"| where id in~ ({values}) "
-        "| project id = tolower(id)"
+        f"{location_filter}| project id = tolower(id)"
     )
+
+
+def visible_resource_ids(
+    resource_ids: tuple[str, ...], token: str, *, locations: tuple[str, ...] = (),
+) -> set[str]:
+    """Resolve caller-visible canonical targets with the listing ownership rules."""
+    visible_ids: set[str] = set()
+    vm_ids = tuple(resource_id for resource_id in resource_ids
+                   if "/microsoft.compute/virtualmachines/" in resource_id)
+    for start in range(0, len(vm_ids), _VISIBILITY_QUERY_CHUNK):
+        chunk = vm_ids[start:start + _VISIBILITY_QUERY_CHUNK]
+        visible_ids.update(
+            str(row["id"]).lower()
+            for row in run_graph_query(build_visibility_query(chunk, locations=locations), token)
+            if row.get("id")
+        )
+    if len(vm_ids) != len(resource_ids):
+        subscriptions = tuple(sorted({subscription_id_from_resource_id(value) for value in resource_ids}))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            vmss_future = executor.submit(
+                run_graph_query, build_uniform_vmss_query(), token, subscription_ids=subscriptions,
+            )
+            pools_future = executor.submit(
+                run_graph_query, build_aks_pool_query(), token, subscription_ids=subscriptions,
+            )
+            aggregates = reconcile_aggregate_resources(vmss_future.result(), pools_future.result())
+        visible_ids.update(row["id"] for row in filter_aggregate_rows(aggregates, locations=locations))
+    return visible_ids

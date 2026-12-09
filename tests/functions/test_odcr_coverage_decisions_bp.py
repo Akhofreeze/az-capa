@@ -25,14 +25,38 @@ class OdcrCoverageDecisionsEndpointTests(unittest.TestCase):
     def _scope(self, subscriptions=("sub-a", "sub-b")):
         return ResolvedAppScope(ConfiguredAppScope(MODE_ALL, (), ()), subscriptions)
 
+    def test_visibility_service_receives_caller_scope_and_missing_targets_do_not_write(self):
+        pool_id = "/subscriptions/sub-a/resourcegroups/rg/providers/microsoft.containerservice/managedclusters/c/agentpools/system"
+        requested = [VM_1.lower(), pool_id]
+        with (
+            patch("functions.odcr_coverage_bp.identity.for_user_action",
+                  return_value=SimpleNamespace(get_token=lambda: "caller")),
+            patch("functions.odcr_coverage_bp.identity.user_audit_metadata",
+                  return_value=UserAuditMetadata("t", "o", "Editor")),
+            patch("functions.odcr_coverage_bp.identity.for_backend_operation"),
+            patch("functions.odcr_coverage_bp.resolve_app_scope", return_value=ResolvedAppScope(
+                ConfiguredAppScope(MODE_ALL, (), ("eastus",)), ("sub-a",),
+            )),
+            patch("functions.odcr_coverage_bp.odcr_coverage_decisions.visible_resource_ids",
+                  return_value={VM_1.lower()}) as visible,
+            patch("functions.odcr_coverage_bp.odcr_coverage_decisions.upsert_change", return_value=[]) as upsert,
+        ):
+            response = update_odcr_coverage_decisions(self._request({
+                "resourceIds": requested, "decision": "required", "priority": "high",
+            }))
+            self.assertEqual(403, response.status_code)
+            self.assertEqual([pool_id], json.loads(response.get_body())["resourceIds"])
+            visible.assert_called_once_with(tuple(requested), "caller", locations=("eastus",))
+            upsert.assert_not_called()
+
     @patch("functions.odcr_coverage_bp.odcr_coverage_decisions.upsert_change")
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
-    @patch("functions.odcr_coverage_bp.run_graph_query")
+    @patch("functions.odcr_coverage_bp.odcr_coverage_decisions.visible_resource_ids")
     @patch("functions.odcr_coverage_bp.identity.user_audit_metadata")
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     def test_bulk_update_validates_visibility_and_writes_once(
-        self, for_user_action, user_audit, run_graph_query, _backend, resolve_scope, upsert
+        self, for_user_action, user_audit, visible, _backend, resolve_scope, upsert
     ):
         who = SimpleNamespace(get_token=lambda: "user-token", source="test")
         for_user_action.return_value = who
@@ -40,7 +64,7 @@ class OdcrCoverageDecisionsEndpointTests(unittest.TestCase):
         user_audit.return_value = audit
         resolve_scope.return_value = self._scope()
         second = VM_1.replace("SUB-A", "SUB-B").replace("VM-1", "VM-2")
-        run_graph_query.return_value = [{"id": VM_1}, {"id": second}]
+        visible.return_value = {VM_1.lower(), second.lower()}
         upsert.return_value = [
             {"resourceId": VM_1.lower(), "odcrCoverage": {"decision": "required"}},
             {"resourceId": second.lower(), "odcrCoverage": {"decision": "required"}},
@@ -55,15 +79,14 @@ class OdcrCoverageDecisionsEndpointTests(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         self.assertEqual(2, json.loads(response.get_body())["count"])
-        self.assertIn("type =~ 'microsoft.compute/virtualmachines'", run_graph_query.call_args.args[0])
-        run_graph_query.assert_called_once_with(run_graph_query.call_args.args[0], "user-token")
+        visible.assert_called_once_with((VM_1.lower(), second.lower()), "user-token", locations=())
         upsert.assert_called_once()
         self.assertEqual(audit, upsert.call_args.args[1])
 
     @patch("functions.odcr_coverage_bp.odcr_coverage_decisions.upsert_change")
     @patch("functions.odcr_coverage_bp.resolve_app_scope")
     @patch("functions.odcr_coverage_bp.identity.for_backend_operation")
-    @patch("functions.odcr_coverage_bp.run_graph_query", return_value=[])
+    @patch("functions.odcr_coverage_bp.odcr_coverage_decisions.visible_resource_ids", return_value=set())
     @patch("functions.odcr_coverage_bp.identity.user_audit_metadata", return_value=UserAuditMetadata("t", "o", "User"))
     @patch("functions.odcr_coverage_bp.identity.for_user_action")
     def test_invisible_vm_is_rejected_before_storage(
@@ -90,7 +113,7 @@ class OdcrCoverageDecisionsEndpointTests(unittest.TestCase):
         for_user_action.return_value = SimpleNamespace(get_token=lambda: "token")
         resolve_scope.return_value = self._scope(("sub-b",))
 
-        with patch("functions.odcr_coverage_bp.run_graph_query") as graph:
+        with patch("functions.odcr_coverage_bp.odcr_coverage_decisions.visible_resource_ids") as graph:
             response = update_odcr_coverage_decisions(self._request({
                 "resourceIds": [VM_1], "decision": None,
             }))

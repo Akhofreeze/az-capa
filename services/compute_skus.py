@@ -107,11 +107,27 @@ def classify_family(family: str | None) -> tuple[str | None, str | None]:
 
 
 def _capabilities(item: dict) -> dict[str, str | None]:
-    return {
-        str(capability.get("name") or "").lower(): capability.get("value")
-        for capability in item.get("capabilities") or []
-        if capability.get("name")
-    }
+    source = item.get("capabilities")
+    if source is None:
+        return {}
+    if not isinstance(source, list):
+        raise ValueError("Compute SKU capabilities must be a list.")
+    capabilities = {}
+    for capability in source:
+        if (
+            not isinstance(capability, dict)
+            or not isinstance(capability.get("name"), str)
+            or not capability["name"].strip()
+        ):
+            raise ValueError("Compute SKU capability has a missing or malformed name.")
+        name = capability["name"].lower()
+        if name == "supportedcapacityreservationtypes":
+            if "value" not in capability:
+                raise ValueError("SupportedCapacityReservationTypes capability is missing its value.")
+            if name in capabilities:
+                raise ValueError("Duplicate SupportedCapacityReservationTypes capability.")
+        capabilities[name] = capability.get("value")
+    return capabilities
 
 
 def _integer(value: str | None) -> int | None:
@@ -197,6 +213,7 @@ def normalize_sku(item: dict, location: str, today: date | None = None) -> dict 
         "capacityReservationSupported": _boolean(
             capabilities.get("capacityreservationsupported")
         ),
+        "supportedCapacityReservationTypes": capabilities.get("supportedcapacityreservationtypes"),
         "retirementStatus": retirement_status,
         "retirementDate": retirement_date,
         "retirementLink": retirement_link,
@@ -244,7 +261,7 @@ def _fetch_catalog(subscription_id: str, token: str) -> dict:
         return result
     try:
         catalog = build_unique_catalog(result["items"])
-    except SkuCatalogConflict as exc:
+    except ValueError as exc:
         return {"status": "error", "error": str(exc)}
     return {
         "status": "ok",
@@ -344,7 +361,7 @@ class ComputeSkuPipeline:
         }
 
     def enrich_vm_rows(self, rows: list[dict]) -> list[dict]:
-        """Attach regional ODCR capability data to VM inventory rows."""
+        """Attach raw regional SKU records and explicit lookup diagnostics."""
         pairs = {
             (str(row.get("vmSize") or ""), str(row.get("location") or ""))
             for row in rows
@@ -355,37 +372,31 @@ class ComputeSkuPipeline:
         except Exception as exc:  # noqa: BLE001 - SKU lookup failure is an unknown prerequisite
             matches = {}
             errors = {
-                (sku_name.lower(), location.lower()): f"Compute SKU catalog lookup failed: {exc}"
+                (sku_name.strip().lower(), location.strip().lower()): f"Compute SKU catalog lookup failed: {exc}"
                 for sku_name, location in pairs
             }
         for row in rows:
             sku_name = str(row.get("vmSize") or "").strip()
             location = str(row.get("location") or "").strip().lower()
             pair = (sku_name.lower(), location)
-            row["capacityReservationSupported"] = None
-            row["capacityReservationSupportReason"] = None
+            row["_skuRecord"] = None
+            row["_skuLookupReason"] = None
             if not sku_name or not location:
                 missing = "VM size" if not sku_name else "location"
-                row["capacityReservationSupportReason"] = (
+                row["_skuLookupReason"] = (
                     f"The VM inventory does not contain a {missing} for this lookup."
                 )
                 continue
             if pair in errors:
-                row["capacityReservationSupportReason"] = errors[pair]
+                row["_skuLookupReason"] = errors[pair]
                 continue
             match = matches.get(pair)
             if match is None:
-                row["capacityReservationSupportReason"] = (
+                row["_skuLookupReason"] = (
                     f"No Compute SKU catalog record was found for {sku_name} in {location}."
                 )
                 continue
-            supported = match.get("capacityReservationSupported")
-            if supported is None:
-                row["capacityReservationSupportReason"] = (
-                    f"The Compute SKU catalog does not report ODCR support for {sku_name} in {location}."
-                )
-                continue
-            row["capacityReservationSupported"] = supported
+            row["_skuRecord"] = match
         return rows
 
     def flush_delete_storage(self, _input: dict) -> dict:

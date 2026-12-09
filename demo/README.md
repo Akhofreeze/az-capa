@@ -21,7 +21,10 @@ From the repository root:
 
 Open `http://127.0.0.1:4173/az-capa/`. The command rebuilds the demo, then serves
 only the generated site on loopback. Keep that terminal open; Ctrl+C stops it.
-Use `.\start-demo.ps1 -Port 4174` if the default port is occupied.
+On Windows, if the port is occupied, the script shows the process name and PID
+and asks before stopping it. Enter `y` or `yes` to stop it and continue; pressing
+Enter or declining cancels startup without rebuilding. Only confirm if it is safe
+to stop that process. Use `.\start-demo.ps1 -Port 4174` to leave it running.
 
 To generate static files without starting a server:
 
@@ -70,7 +73,26 @@ the publish command; pushes to `main` do not automatically update the demo.
 
 ## Demo behavior
 
-- 42 VMs across three fictional subscriptions and two regions.
+- 54 canonical resources across three fictional subscriptions and two regions:
+  42 VMs, six standalone Uniform VM scale sets, and six AKS node pools.
+- Schema-5 Capacity backing for every type: Fully backed, Partially backed,
+  Not backed, Unknown, and No current instances. Aggregate fractions say
+  `At least P/N`; they are conservative backing, not allocated-instance counts.
+- Zonal/regional and multi-model pools, independent zone/reservation buckets,
+  cross-subscription physical-zone matching, missing mapping, confirmed empty
+  VMSS/pool inventories, unresolved backing at desired zero, and genuine incomplete
+  instance discovery. Configured-count differences do not veto nonempty discovery;
+  no configured model counts are serialized.
+- Configured association is independent of backing. A pool without a desired
+  CRG can be Fully backed through its effective instance references, with a
+  configuration warning. The CRG column always uses the pool's desired reference.
+- Shared reservation pressure includes consumers outside visible scope, even
+  without optional friendly metadata. Missing/incomplete memberships stay
+  explicit; readable absent capacity contributes zero without claiming Azure
+  reported zero, and valid positive capacity remains usable during a failed
+  reservation operation. Invalid capacity gives Unknown.
+- Coverage rows/details contain neither desired-instance counts nor power state.
+  Usage histories and the independent Allocation Events contract are unchanged.
 - Six reservation groups and 24 reservations, including six deleted reservations.
 - Representative prerequisite and reservation states, Business Context values,
   and 30 daily synthetic usage values with rolling 1/7/30-day totals.
@@ -79,6 +101,9 @@ the publish command; pushes to `main` do not automatically update the demo.
   spikes, and gradually increasing waste. Timing and amounts differ between
   reservations, including different deletion dates.
 - Existing charts, filters, grouping, zone switching, pagination, and CSV export.
+- Coverage and Usage reuse shared resource copy menus, including expanded Usage
+  child reservations. Subscription names stay plain text with name/ID copy
+  actions; fictional resource portal destinations remain disabled.
 - Single/bulk coverage decisions with local priority, note, and audit updates.
 
 The yellow **Demo** bullet beside the app name identifies the synthetic
@@ -117,9 +142,10 @@ With the project's existing Python development environment, also run:
 .\.venv\Scripts\python.exe -m pytest tests\integration\test_demo_contracts.py tests\integration\test_report_model.py tests\integration\test_web_assets.py -q
 ```
 
-Backend contract tests check prerequisite metadata, compact VM projection, valid
-decision payloads, rolling usage metrics, and reservation lifecycle consistency
-using synthetic instance views. They do not contact Azure.
+Backend contract tests check prerequisite metadata, mixed-resource projection,
+valid decision payloads, rolling usage metrics, the five shared evidence maps,
+reference closure, removed fields and independent N/Q/O/P arithmetic. They do
+not contact Azure.
 
 Browser smoke checklist:
 
@@ -128,8 +154,17 @@ Browser smoke checklist:
 2. Filter by subscription, location, and Business Context; compare scope across
    reports and verify it survives reload.
 3. Use report facets, grouping, search, zone switching, pagination, and CSV export.
+   Filter Resource type to see six VMSS or six AKS pools; inspect zero counts,
+   the decision-focused editor, all five Capacity backing categories, and AKS
+   CRG warnings. Open Capacity backing details for a multi-model pool and a
+   partial result; check this resource versus other consumers, unmatched
+   instances, complete/unavailable/incomplete evidence, and separate fractions.
+   Opening the drawer must not make an Azure request.
 4. Save single/bulk decisions and clear one; reload and verify persistence.
 5. In Usage, switch groups/reservations and hours/cost; include deleted records.
+   Exercise copy menus on resources, subscriptions and expanded reservations:
+   keyboard/Tab/Escape, focus restoration and clipboard failures. Check five
+   loading rows with the shared stagger in both reports.
 6. Visit Settings, Allocation Events, and an unknown hash directly; expect Coverage.
 7. Check the header indicator with hover, keyboard focus, and a narrow viewport.
    Open its details to Reset demo. Leave the preview in its reset state.
@@ -140,20 +175,33 @@ Browser smoke checklist:
   fixture source. Packaging emits API-ready `demo/fixtures.json`; do not edit the
   generated JSON. Keep IDs, VM/reservation relationships, counts, and usage totals
   coherent. No captured customer payloads or actual configuration belong here.
+- Coverage's `protectionDetails` has exactly `resources`, `models`, `instances`,
+  `capacityReservationGroups`, and `capacityReservations` maps keyed by
+  normalized IDs. `EvidenceIds` uses explicit `state`/`ids`, and diagnostics use
+  `code`/`field`/`message`/`relatedIds`. Shared reservations appear once and reuse
+  Usage IDs/names. The generator alone derives assessment results from current
+  inventory, capacity and membership (`P = min(N, max(0, Q - O))`); renderers
+  consume those results without recalculation.
 - [transport.js](transport.js) handles only the six report/startup contracts
   documented in [the plan](../docs/planning/static-odcr-demo.md). Keep response
   schemas aligned with backend projections; unknown routes intentionally fail.
+  Filtered Coverage responses retain the shared evidence block unchanged, so
+  hiding rows cannot reduce associated demand or change backing results.
 - [bootstrap.js](bootstrap.js) wraps the shared root only in the demo package,
   limits navigation, and injects demo-local preferences/reset.
 - [package.js](package.js) copies shared assets and licenses, replaces the
   transport in generated output, and inserts the bootstrap at one explicit HTML
   marker. It refuses missing/duplicate markers, unexpected assets, and linked
   output directories. It never rewrites production source files.
+  Validation also rejects schema/status/count defects, missing shared references
+  and retired Coverage fields; outside consumer IDs need not have metadata.
 
 UI-only report changes normally flow through unchanged. New fields, API calls,
 or interactions need fixture/adapter updates and focused tests. Re-run the local
 browser checklist after report changes; automated model tests alone do not prove
-the rendered experience.
+the rendered experience. See the [Coverage validation record](../docs/planning/odcr-coverage-resource-validation.md)
+for current evidence, implementation gaps and checks needing a synthetic
+Allocation Events harness rather than this demo.
 
 The Function packager copies explicit application directories, not this demo
 source directory. Its validation rejects demo directories and verifies the

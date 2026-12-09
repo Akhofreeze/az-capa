@@ -7,7 +7,6 @@ the portal. Locally the user identity resolves to the Azure CLI account.
 """
 from __future__ import annotations
 
-import concurrent.futures
 import json
 import logging
 import time
@@ -20,29 +19,18 @@ from core import identity
 from services.app_scope import resolve_app_scope
 from . import _authorization as authorization
 from ._app_scope_http import app_scope_error_response
-from services import compute_skus, odcr_coverage_decisions, request_dimensions, zone_mapping
+from services import odcr_coverage_decisions, request_dimensions
 from services.feature_activation import ODCR
-from services.subscription_context import enrich_rows_with_business_context
-from services.odcr_coverage_decisions import build_visibility_query, parse_decision_change, subscription_id_from_resource_id
-from clients.resource_graph import get_subscription_inventory, run_graph_query
+from services.odcr_coverage_decisions import parse_decision_change, subscription_id_from_resource_id
+from clients.resource_graph import get_subscription_inventory
 from services.odcr_coverage import (
-    apply_physical_zones,
-    apply_odcr_eligibility,
-    build_capacity_reservation_graph_query,
     build_vm_graph_query,
-    enrich_vm_reservation_lifecycle,
-    filter_vm_reservation_statuses,
-    project_vm_list_row,
-    reconcile_vm_reservations,
+    build_coverage_report,
     vm_list_metadata,
-    zone_mapping_pairs,
 )
+from services.odcr_protection import empty_details
 
 bp = df.Blueprint()
-# Keep Resource Graph ID filters small enough for predictable query payloads;
-# this is independent from Azure Table's 100-operation transaction limit.
-_VISIBILITY_QUERY_CHUNK = 100
-
 
 def _query_values(req: func.HttpRequest, name: str) -> list[str] | None:
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.url).query, keep_blank_values=True)
@@ -74,13 +62,12 @@ def _vm_request_filters(req: func.HttpRequest) -> dict[str, list[str] | None]:
             "deploymentType": None,
             "vmSize": None,
             "vmssFlexible": None,
-            "reservationStatus": None,
         }
     filters = {
         name: _query_values(req, name)
         for name in (
             "subscriptionId", "location", "resourceGroup", "deploymentType",
-            "vmSize", "vmssFlexible", "reservationStatus",
+            "vmSize", "vmssFlexible",
         )
     }
     filters["contextFilters"] = []
@@ -168,7 +155,7 @@ def global_filters_catalogue(req: func.HttpRequest) -> func.HttpResponse:
 
 @bp.route(route="api/odcr/coverage", methods=["GET", "POST"])
 def vm_list(req: func.HttpRequest) -> func.HttpResponse:
-    """List VMs the signed-in user can read (portal parity, via Resource Graph)."""
+    """List canonical coverage resources visible through caller-token ARG."""
     try:
         authorization.require_user(req, feature=ODCR)
     except authorization.AuthorizationError as exc:
@@ -186,14 +173,13 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
         who = identity.for_user_action(req)
     except identity.UserNotAuthenticated:
         return func.HttpResponse(
-            json.dumps({"error": "not_authenticated", "message": "Sign in to list VMs."}),
+            json.dumps({"error": "not_authenticated", "message": "Sign in to list resources."}),
             status_code=401,
             mimetype="application/json",
         )
 
     try:
         filters = _vm_request_filters(req)
-        reservation_statuses = filters["reservationStatus"]
         requested_subscriptions = filters["subscriptionId"]
         requested_locations = filters["location"]
         requested_context = filters["contextFilters"]
@@ -207,7 +193,6 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
             deployment_types=deployment_types,
             vm_sizes=vm_sizes,
             vmss_flexible=vmss_flexible,
-            reservation_statuses=reservation_statuses,
         )
     except ValueError as exc:
         return func.HttpResponse(
@@ -253,87 +238,18 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
                 "count": 0,
                 "metadata": metadata,
                 "value": [],
+                "protectionDetails": empty_details(),
             }),
             mimetype="application/json",
         )
 
-    query = build_vm_graph_query(
-        resource_groups=resource_groups,
-        locations=effective_locations,
-        deployment_types=deployment_types,
-        vm_sizes=vm_sizes,
-        vmss_flexible=vmss_flexible,
-        reservation_statuses=reservation_statuses,
-    )
-    reservation_query = build_capacity_reservation_graph_query()
-
     try:
         token = time_stage("user_token", who.get_token)
-        resource_graph_started_at = time.perf_counter()
-
-        def run_timed_graph_query(
-            graph_query: str,
-            subscription_ids: tuple[str, ...] | None = None,
-        ) -> tuple[list[dict], float]:
-            query_started_at = time.perf_counter()
-            result = run_graph_query(
-                graph_query,
-                token,
-                subscription_ids=subscription_ids,
-            )
-            return result, time.perf_counter() - query_started_at
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            vm_future = executor.submit(run_timed_graph_query, query, effective_subscriptions)
-            reservation_future = executor.submit(run_timed_graph_query, reservation_query)
-            rows, timings["vm_resource_graph"] = vm_future.result()
-            reservation_rows, timings["capacity_reservation_resource_graph"] = reservation_future.result()
-        timings["resource_graph"] = time.perf_counter() - resource_graph_started_at
-        pairs = zone_mapping_pairs(rows, reservation_rows)
-        mappings = time_stage(
-            "zone_mapping_lookup",
-            lambda: zone_mapping.pipeline.get_mappings(pairs),
+        filters["location"] = effective_locations
+        report, graph_timings = build_coverage_report(
+            token, effective_subscriptions, filters=filters, dimensions=dimensions,
         )
-        time_stage(
-            "physical_zone_enrichment",
-            lambda: apply_physical_zones(rows, reservation_rows, mappings),
-        )
-        rows = time_stage(
-            "resource_graph_reconcile",
-            lambda: reconcile_vm_reservations(rows, reservation_rows),
-        )
-        vm_count = len(rows)
-        reservation_count = len({
-            reservation_id
-            for row in rows
-            for reservation_id in (row.get("matchingCapacityReservationIds") or [])
-            if reservation_id
-        })
-        rows = time_stage(
-            "reservation_instance_views",
-            lambda: enrich_vm_reservation_lifecycle(rows, token),
-        )
-        rows = time_stage("compute_sku_lookup", lambda: compute_skus.pipeline.enrich_vm_rows(rows))
-        rows = time_stage("odcr_eligibility", lambda: apply_odcr_eligibility(rows))
-        rows = time_stage(
-            "reservation_status_filter",
-            lambda: filter_vm_reservation_statuses(rows, reservation_statuses),
-        )
-        subscriptions = {row.get("subscriptionId") for row in rows if row.get("subscriptionId")}
-        coverage_by_id = time_stage(
-            "coverage_table_lookup",
-            lambda: odcr_coverage_decisions.get_for_subscriptions(subscriptions),
-        )
-
-        def attach_coverage() -> None:
-            for row in rows:
-                row["odcrCoverage"] = coverage_by_id.get(str(row.get("id") or "").lower())
-
-        time_stage("coverage_join", attach_coverage)
-        time_stage(
-            "request_dimensions_enrichment",
-            lambda: dimensions.enrich_rows(rows),
-        )
+        timings.update(graph_timings)
     except Exception as exc:  # noqa: BLE001 — surfaced to the UI as an error
         logging.exception("VM list query failed (identity source=%s)", who.source)
         return func.HttpResponse(
@@ -342,22 +258,15 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
             mimetype="application/json",
         )
 
-    response_rows = [project_vm_list_row(row) for row in rows]
-    response_metadata = vm_list_metadata()
-    response_metadata.update(dimensions.metadata())
     body = time_stage(
         "json_serialization",
-        lambda: json.dumps({
-            "count": len(response_rows),
-            "metadata": response_metadata,
-            "value": response_rows,
-        }),
+        lambda: json.dumps(report),
     )
     timings["total"] = time.perf_counter() - started_at
     logging.info(
         "VM list performance: vms=%d reservations=%d output_bytes=%d timings_ms=%s",
-        vm_count,
-        reservation_count,
+        len(report["value"]),
+        len(report["protectionDetails"]["capacityReservations"]),
         len(body.encode("utf-8")),
         {name: round(seconds * 1000, 1) for name, seconds in timings.items()},
     )
@@ -369,7 +278,7 @@ def vm_list(req: func.HttpRequest) -> func.HttpResponse:
         mimetype="application/json",
         headers={
             "Server-Timing": server_timing,
-            "X-VM-List-Counts": f"vms={vm_count}; reservations={reservation_count}",
+            "X-VM-List-Counts": f"resources={report['count']}; reservations={len(report['protectionDetails']['capacityReservations'])}",
         },
     )
 
@@ -380,7 +289,7 @@ def _json_response(body: dict, status_code: int = 200) -> func.HttpResponse:
 
 @bp.route(route="api/odcr/coverage/decisions", methods=["PUT"])
 def update_odcr_coverage_decisions(req: func.HttpRequest) -> func.HttpResponse:
-    """Apply one shared ODCR coverage decision to one or more visible VMs."""
+    """Apply a shared decision to canonical caller-visible coverage resources."""
     try:
         authorization.require_user(req, feature=ODCR)
     except authorization.AuthorizationError as exc:
@@ -413,18 +322,13 @@ def update_odcr_coverage_decisions(req: func.HttpRequest) -> func.HttpResponse:
     if not requested_subscriptions.issubset(set(app_scope.subscription_ids)):
         return _json_response({
             "error": "vm_not_accessible",
-            "message": "Every VM must be within the configured application scope and visible to the signed-in user.",
+            "message": "Every resource must be within application scope and visible to the signed-in user.",
         }, 403)
 
     try:
-        visible_ids: set[str] = set()
-        for start in range(0, len(change.resource_ids), _VISIBILITY_QUERY_CHUNK):
-            chunk = change.resource_ids[start:start + _VISIBILITY_QUERY_CHUNK]
-            visible_ids.update(
-                str(row.get("id") or "").lower()
-                for row in run_graph_query(build_visibility_query(chunk), token)
-                if row.get("id")
-            )
+        visible_ids = odcr_coverage_decisions.visible_resource_ids(
+            change.resource_ids, token, locations=app_scope.configured.locations,
+        )
     except Exception as exc:  # noqa: BLE001 - surfaced as a stable API error
         logging.exception("VM visibility validation failed for ODCR coverage update")
         return _json_response({"error": "visibility_check_failed", "message": str(exc)}, 502)
@@ -432,7 +336,7 @@ def update_odcr_coverage_decisions(req: func.HttpRequest) -> func.HttpResponse:
     if missing_ids:
         return _json_response({
             "error": "vm_not_accessible",
-            "message": "Every VM must be within the configured application scope and visible to the signed-in user.",
+            "message": "Every resource must be canonical, within application scope and visible to the signed-in user.",
             "resourceIds": missing_ids,
         }, 403)
 

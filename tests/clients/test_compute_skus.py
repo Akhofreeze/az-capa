@@ -4,6 +4,8 @@ import http.client
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from clients.compute_skus import fetch_catalog_pages
 
 
@@ -44,3 +46,24 @@ def test_incomplete_response_is_transient(urlopen):
     assert result["status"] == "transient"
     assert result["retryAfter"] == 5
     assert "1024 more expected" in result["error"]
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"value": None}, {"value": {}}, {"value": ""}, {"value": [None]}, [],
+    {"value": [], "nextLink": False}, {"value": [], "nextLink": ""},
+])
+@patch("clients.compute_skus.urllib.request.urlopen")
+def test_incomplete_or_malformed_page_cannot_become_success(urlopen, payload):
+    first = MagicMock()
+    first.__enter__.return_value.read.return_value = json.dumps({
+        "value": [{"name": "Standard_D2s_v5"}],
+        "nextLink": "https://management.azure.com/next-page",
+    }).encode()
+    second = MagicMock()
+    second.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+    urlopen.side_effect = [first, second]
+
+    result = fetch_catalog_pages("sub-a", "token")
+
+    assert result["status"] == "error"
+    assert "items" not in result

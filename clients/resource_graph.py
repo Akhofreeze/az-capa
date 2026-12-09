@@ -90,9 +90,16 @@ def run_graph_query(
         ))
         if not subscriptions:
             return []
+        if len(subscriptions) > 500:
+            return [
+                row
+                for start in range(0, len(subscriptions), 500)
+                for row in run_graph_query(kql, token, subscription_ids=subscriptions[start:start + 500])
+            ]
 
     rows: list[dict] = []
     skip_token = None
+    seen_tokens = set()
     while True:
         options = {"resultFormat": "objectArray", "$top": 1000}
         if skip_token:
@@ -101,9 +108,18 @@ def run_graph_query(
         if subscriptions is not None:
             request["subscriptions"] = subscriptions
         payload = _post(_RG_URL, token, request)
-        rows.extend(payload.get("data", []) or [])
+        data = payload.get("data")
+        if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+            raise RuntimeError("Resource Graph returned an invalid objectArray page.")
+        rows.extend(data)
         skip_token = payload.get("$skipToken")
+        if skip_token:
+            if not isinstance(skip_token, str) or skip_token in seen_tokens:
+                raise RuntimeError("Resource Graph returned an invalid or repeated continuation token.")
+            seen_tokens.add(skip_token)
         if not skip_token:
+            if str(payload.get("resultTruncated", "")).lower() == "true":
+                raise RuntimeError("Resource Graph truncated results without a continuation token.")
             break
     return rows
 

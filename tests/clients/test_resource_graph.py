@@ -79,9 +79,60 @@ def test_graph_query_uses_subscription_scope_on_every_page(post):
 
 
 @patch("clients.resource_graph._post")
+def test_graph_query_later_page_failure_raises_without_returning_partial_inventory(post):
+    failure = RuntimeError("Resource Graph continuation request failed (503)")
+    post.side_effect = [
+        {"data": [{"id": "first-page-resource"}], "$skipToken": "next"},
+        failure,
+    ]
+
+    with pytest.raises(RuntimeError, match="continuation request failed") as raised:
+        run_graph_query("resources", "caller", subscription_ids=["sub-a"])
+
+    assert raised.value is failure
+    assert post.call_count == 2
+    assert post.call_args_list[1].args[2]["options"]["$skipToken"] == "next"
+    assert post.call_args_list[1].args[2]["subscriptions"] == ["sub-a"]
+
+
+@patch("clients.resource_graph._post")
 def test_graph_query_empty_subscription_scope_fails_closed(post):
     assert run_graph_query("resources", "token", subscription_ids=[]) == []
     post.assert_not_called()
+
+
+@patch("clients.resource_graph._post")
+def test_graph_query_bounds_subscription_batches_and_keeps_continuations(post):
+    post.side_effect = [
+        {"data": [{"id": "a"}], "$skipToken": "next", "resultTruncated": True},
+        {"data": [{"id": "b"}]},
+        {"data": [{"id": "c"}]},
+    ]
+    assert run_graph_query("resources", "token", subscription_ids=[
+        f"sub-{index}" for index in range(501)
+    ]) == [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+    assert [len(call.args[2]["subscriptions"]) for call in post.call_args_list] == [500, 500, 1]
+    assert post.call_args_list[1].args[2]["options"]["$skipToken"] == "next"
+
+
+@patch("clients.resource_graph._post", return_value={"data": [], "resultTruncated": "true"})
+def test_graph_query_rejects_unrecoverable_truncation(_post):
+    with pytest.raises(RuntimeError, match="truncated"):
+        run_graph_query("resources", "token")
+
+
+@pytest.mark.parametrize("data", [None, {}, "not rows", [False]])
+def test_graph_query_rejects_malformed_pages_instead_of_empty_or_partial_success(data):
+    with patch("clients.resource_graph._post", return_value={"data": data}):
+        with pytest.raises(RuntimeError, match="objectArray"):
+            run_graph_query("resources", "token")
+
+
+def test_graph_query_rejects_repeated_continuation_instead_of_looping():
+    with patch("clients.resource_graph._post", return_value={"data": [], "$skipToken": "same"}) as post:
+        with pytest.raises(RuntimeError, match="continuation"):
+            run_graph_query("resources", "token")
+    assert post.call_count == 2
 
 
 @patch("clients.resource_graph.run_graph_query")
