@@ -48,6 +48,12 @@ build that runs the Python test suite.
 
 Use the launcher script as the single entrypoint for local startup.
 
+0. Install local prerequisites:
+   - Azure Functions Core Tools v4 (`func`)
+   - Azurite (the launcher uses the Azurite VS Code extension)
+   - Azure CLI (`az`)
+   - Python 3.12 and PowerShell 7
+
 1. Sign in to Azure CLI and select the target subscription:
 
 ```powershell
