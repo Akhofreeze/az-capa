@@ -54,14 +54,21 @@ Use the launcher script as the single entrypoint for local startup.
    - Azure CLI (`az`)
    - Python 3.12 and PowerShell 7
 
-1. Sign in to Azure CLI and select the target subscription:
+1. Create the local Python environment:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+2. Sign in to Azure CLI and select the target subscription:
 
 ```powershell
 az login
 az account show
 ```
 
-2. Create `local.settings.ENTREPRISE.json` in the repository root (or copy
+3. Create `local.settings.ENTREPRISE.json` in the repository root (or copy
 `local.settings.json.example`) and fill values as below:
 
 ```json
@@ -98,7 +105,7 @@ az account show
 }
 ```
 
-3. Run:
+4. Run:
 
 ```powershell
 .\start-local.ps1 ENTREPRISE
