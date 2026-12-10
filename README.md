@@ -65,3 +65,7 @@ manual GitHub Pages publishing.
 
 Azure Capacity is licensed under the [Apache License 2.0](LICENSE).
 Third-party components remain subject to their respective licenses.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and contribution guidance.
