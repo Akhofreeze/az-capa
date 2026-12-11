@@ -193,6 +193,7 @@ function app() {
           tenantId: data.tenantId || "",
           objectId: data.objectId || "",
         };
+        if (this.user.authenticated && !this.user.local && !this.demo) enableAuthRefresh();
       } catch (error) {
         this.user = {
           name: "Not authorized",
