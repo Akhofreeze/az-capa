@@ -6,13 +6,18 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "..", "web", "js", "shared", "transport.js"), "utf8");
 
-function harness(fetch) {
+function harness(fetch, timers = { setTimeout, clearTimeout }, extras = {}) {
   let now = 0;
-  const context = vm.createContext({ fetch, Date: { now: () => now }, Error });
+  const messages = [];
+  const context = vm.createContext({
+    fetch, Date: { now: () => now }, Error, AbortController, ...timers, messages,
+    ...extras,
+  });
   vm.runInContext(source, context);
   return {
     run: (code) => vm.runInContext(code, context),
     advance: (ms) => { now += ms; },
+    messages,
   };
 }
 
@@ -49,21 +54,30 @@ test("concurrent requests share one refresh and wait for it", async () => {
   assert.deepEqual(calls, ["/.auth/refresh", "/api/one", "/api/two"]);
 });
 
-test("failed refresh blocks operations, reports the error and retries later", async () => {
+test("failed refresh reports once, allows requests, and retries later", async () => {
   const calls = [];
   let succeed = false;
   const h = harness(async (url) => {
     calls.push(url);
-    return { ok: succeed, status: succeed ? 200 : 401 };
+    if (url === "/.auth/refresh") return { ok: succeed, status: succeed ? 200 : 403 };
+    return { ok: true, status: 200 };
   });
-  h.run("enableAuthRefresh()");
-  await assert.rejects(h.run('sendRequest("/api/write", { method: "POST" })'), /Could not renew your session.*HTTP 401/);
-  await assert.rejects(h.run('sendRequest("/api/write", { method: "POST" })'), /Could not renew your session/);
-  assert.deepEqual(calls, ["/.auth/refresh"]);
+  h.run("enableAuthRefresh(message => messages.push(message))");
+  await h.run('sendRequest("/api/write", { method: "POST" })');
+  await h.run('sendRequest("/api/other")');
+  assert.deepEqual(calls, ["/.auth/refresh", "/api/write", "/api/other"]);
+  assert.match(h.messages[0], /Could not renew your session.*HTTP 403/);
+  h.advance(30000);
+  await h.run('sendRequest("/api/other")');
+  assert.equal(h.messages.length, 1);
   succeed = true;
   h.advance(30000);
   await h.run('sendRequest("/api/write", { method: "POST" })');
-  assert.deepEqual(calls, ["/.auth/refresh", "/.auth/refresh", "/api/write"]);
+  assert.deepEqual(calls.slice(-2), ["/.auth/refresh", "/api/write"]);
+  succeed = false;
+  h.advance(15 * 60 * 1000);
+  await h.run('sendRequest("/api/other")');
+  assert.equal(h.messages.length, 2);
 });
 
 test("aborted requests are not sent after a shared refresh", async () => {
@@ -83,18 +97,41 @@ test("aborted requests are not sent after a shared refresh", async () => {
   assert.deepEqual(calls, ["/.auth/refresh"]);
 });
 
-test("redirects and network errors do not permit requests with stale credentials", async () => {
+test("redirects and network errors are reported without blocking requests", async () => {
   for (const result of [{ ok: true, redirected: true, status: 200 }, new Error("offline")]) {
     const calls = [];
     const h = harness(async (url) => {
       calls.push(url);
+      if (url !== "/.auth/refresh") return { ok: true, status: 200 };
       if (result instanceof Error) throw result;
       return result;
     });
-    h.run("enableAuthRefresh()");
-    await assert.rejects(h.run('sendRequest("/api/write", { method: "POST" })'), /Could not renew your session/);
-    assert.deepEqual(calls, ["/.auth/refresh"]);
+    h.run("enableAuthRefresh(message => messages.push(message))");
+    await h.run('sendRequest("/api/write", { method: "POST" })');
+    assert.match(h.messages[0], /Could not renew your session/);
+    assert.deepEqual(calls, ["/.auth/refresh", "/api/write"]);
   }
+});
+
+test("a stalled refresh times out and releases the API request", async () => {
+  const calls = [];
+  let expire;
+  const h = harness((url, options) => {
+    calls.push(url);
+    if (url !== "/.auth/refresh") return Promise.resolve({ ok: true });
+    return new Promise((_resolve, reject) => {
+      options.signal.addEventListener("abort", () => reject(new Error("refresh timed out")));
+    });
+  }, {
+    setTimeout: (callback, ms) => { assert.equal(ms, 10000); expire = callback; return 1; },
+    clearTimeout: () => {},
+  });
+  h.run("enableAuthRefresh(message => messages.push(message))");
+  const request = h.run('sendRequest("/api/other")');
+  expire();
+  await request;
+  assert.deepEqual(calls, ["/.auth/refresh", "/api/other"]);
+  assert.match(h.messages[0], /refresh timed out/);
 });
 
 test("an API authorization failure never replays a write", async () => {
@@ -107,4 +144,30 @@ test("an API authorization failure never replays a write", async () => {
   const response = await h.run('sendRequest("/api/write", { method: "POST" })');
   assert.equal(response.status, 401);
   assert.deepEqual(calls, ["/.auth/refresh", "/api/write"]);
+});
+
+test("401 after refresh failure redirects once to Easy Auth login", async () => {
+  const calls = [];
+  const redirects = [];
+  const h = harness(async (url) => {
+    calls.push(url);
+    if (url === "/.auth/refresh") return { ok: false, status: 403 };
+    return { ok: false, status: 401 };
+  }, { setTimeout, clearTimeout }, {
+    window: {
+      location: {
+        pathname: "/",
+        search: "",
+        hash: "",
+        assign: (url) => redirects.push(url),
+      },
+    },
+  });
+  h.run("enableAuthRefresh()");
+  const first = await h.run('sendRequest("/api/odcr/coverage", { method: "POST" })');
+  const second = await h.run('sendRequest("/api/odcr/coverage", { method: "POST" })');
+  assert.equal(first.status, 401);
+  assert.equal(second.status, 401);
+  assert.deepEqual(calls, ["/.auth/refresh", "/api/odcr/coverage", "/api/odcr/coverage"]);
+  assert.deepEqual(redirects, ["/.auth/login/aad?post_login_redirect_uri=%2F"]);
 });
