@@ -65,3 +65,9 @@ manual GitHub Pages publishing.
 
 Azure Capacity is licensed under the [Apache License 2.0](LICENSE).
 Third-party components remain subject to their respective licenses.
+
+## Contributors
+
+This project exists thanks to everyone who contributes. [Contribute](CONTRIBUTING.md).
+
+[![Project contributors](https://contrib.rocks/image?repo=gibet-code/az-capa)](https://github.com/gibet-code/az-capa/graphs/contributors)
