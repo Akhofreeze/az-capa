@@ -27,20 +27,8 @@ maintainers need to define one before security reports can be accepted.
 
 ## Development setup
 
-For the synthetic UI demo, follow the [demo guide](demo/README.md); it requires
-Node.js 22+ and PowerShell 7+, but no Azure account or backend.
-
-For Python tests, use Python 3.12 and create a virtual environment. From the
-repository root:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest -q
-```
-
-On Linux, use `.venv/bin/python` instead of `.\.venv\Scripts\python.exe`.
-Some frontend integration tests require Node.js. See the [package build
+Use Python 3.12 and PowerShell 7 for backend development. Some frontend
+integration tests require Node.js. See the [package build
 guide](docs/operations/function-package-deployment.md) for a containerized
 build that runs the Python test suite.
 
@@ -58,7 +46,7 @@ Use the launcher script as the single entrypoint for local startup.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
 2. Sign in to Azure CLI and select the target subscription:
@@ -69,7 +57,9 @@ az account show
 ```
 
 3. Create `local.settings.ENTREPRISE.json` in the repository root (or copy
-`local.settings.json.example`) and fill values as below:
+`local.settings.json.example`). For field-by-field details, see
+[Environment variables](docs/operations/environment-variables.md). Fill values
+as below:
 
 ```json
 {
@@ -149,6 +139,17 @@ node --test demo\tests\demo.test.js
 
 The demo test command above is for Windows. See the demo guide for preview and
 packaging instructions.
+
+### Run the local demo
+
+The local demo does not need Azure login, Functions runtime, or Azurite. From
+the repository root:
+
+```powershell
+.\start-demo.ps1
+```
+
+For details, options, and publishing flow, see [demo/README.md](demo/README.md).
 
 ## Pull requests
 
